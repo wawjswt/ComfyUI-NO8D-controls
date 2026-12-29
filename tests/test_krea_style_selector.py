@@ -96,7 +96,8 @@ class KreaStyleSelectorTests(unittest.TestCase):
             "const cursorName = node._no8dKreaCursorName || styleWidget.value;",
             source,
         )
-        self.assertIn(
+        self.assertIn("const checked = names.has(item.name);", source)
+        self.assertNotIn(
             "item.name === node._no8dKreaCursorName ? \" selected\"",
             source,
         )

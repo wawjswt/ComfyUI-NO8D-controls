@@ -1,3 +1,4 @@
+import { applyTextReplacements } from "../../scripts/utils.js";
 import { app } from "../../scripts/app.js";
 import { prepareLegacyCanvas, legacyCanvasPosition, releaseLegacyCanvas } from "./no8d_canvas.js";
 import { api } from "../../scripts/api.js";
@@ -46,6 +47,7 @@ const NODE_RESIZE_CORNER_SIZE = 24;
 const AUTO_OUTPUT_PROPERTY = "no8d_generate_auto_output";
 const manualOutputQueueNodes = new Set();
 let activeLocale = "";
+let emptyPreviewLabel = "";
 
 function isGenerateNode(node) {
     const type = node?.constructor?.comfyClass || node?.comfyClass || node?.type;
@@ -91,7 +93,7 @@ function setGenerateAutoOutputEnabled(node, value) {
     if (!node) return;
     node.properties = node.properties || {};
     node.properties[AUTO_OUTPUT_PROPERTY] = Boolean(value);
-    setDirty();
+    requestNodeDraw(node);
 }
 
 function hideToolbarWidgets(node) {
@@ -118,11 +120,11 @@ function seedControlWidget(node) {
         && /control_after_generate/i.test(widget.name));
 }
 
-function setNativeWidget(widget, value) {
+function setNativeWidget(node, widget, value) {
     if (!widget) return;
     widget.value = value;
     widget.callback?.(value);
-    setDirty();
+    requestNodeDraw(node);
 }
 
 function clampNumber(value, min, max) {
@@ -135,21 +137,39 @@ function selectNumberOnFocus(element) {
     element.addEventListener("click", select);
 }
 
+function originalPrefix(node) {
+    const saved = node.properties?.no8d_original_save;
+    if (typeof saved === "string") return saved;
+    if (typeof saved?.prefix === "string") return [saved.directory, saved.prefix].filter(Boolean).join("/");
+    return "NO8D/Originals/NO8D_%seed%";
+}
+
 function createSamplerPanel(node) {
     if (node._no8dGenerateSamplerPanel || typeof node.addDOMWidget !== "function") return;
     const root = document.createElement("div");
     root.classList.add("no8d-ui");
     root.style.cssText = [
-        "display:grid", "grid-template-rows:repeat(2,36px)", "gap:6px",
+        "display:grid", "grid-template-rows:repeat(2,36px)", "gap:6px", "grid-template-columns:minmax(0,1fr)", "overflow-x:auto", "overflow-y:hidden", "scrollbar-width:thin",
         "box-sizing:border-box", "width:100%", "height:96px", "padding:9px 8px",
         "--comfy-widget-min-height:96px", "--comfy-widget-max-height:96px",
         "background:#171717", "color:#ddd", "font:12px sans-serif",
     ].join(";");
     registerBypassElement(node, root);
 
+    // The DOM host may retain its initial narrow width after graph restore.
+    // Use the preview’s logical width, independent of viewport zoom and DPR.
+    let lastWidth;
+    node._no8dSyncSamplerWidth = (width) => {
+        if (!Number.isFinite(width) || width <= 0 || width === lastWidth) return;
+        lastWidth = width;
+        const inner = Math.max(1, width - 2 * PAD);
+        root.style.minWidth = root.style.maxWidth = inner + "px";
+    };
+    node._no8dSyncSamplerWidth(node.size?.[0]);
+
     const makeRow = (columns) => {
         const row = document.createElement("div");
-        row.style.cssText = `display:grid;grid-template-columns:${columns};gap:10px;align-items:center;min-width:0;`;
+        row.style.cssText = `display:grid;grid-template-columns:${columns};gap:8px;align-items:center;min-width:492px;`;
         root.append(row);
         return row;
     };
@@ -175,7 +195,7 @@ function createSamplerPanel(node) {
             option.textContent = String(value);
             element.append(option);
         }
-        element.addEventListener("change", () => setNativeWidget(widget, element.value));
+        element.addEventListener("change", () => setNativeWidget(node, widget, element.value));
         return element;
     };
     const number = (name, { digits = 0, onStep = null } = {}) => {
@@ -190,11 +210,12 @@ function createSamplerPanel(node) {
         element.dataset.digits = String(digits);
         selectNumberOnFocus(element);
         element.addEventListener("change", () => {
+            if (element.disabled) return;
             const value = Number(element.value);
-            if (Number.isFinite(value)) setNativeWidget(widget, value);
+            if (Number.isFinite(value)) setNativeWidget(node, widget, value);
         });
         element.addEventListener("keydown", (event) => {
-            if (shouldPassKeyToComfy(event)) return;
+            if (element.disabled || shouldPassKeyToComfy(event)) return;
             if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
             event.preventDefault();
             event.stopPropagation();
@@ -205,7 +226,7 @@ function createSamplerPanel(node) {
             const next = clampNumber(raw + direction * amount, min, max);
             const value = digits > 0 ? Number(next.toFixed(digits)) : Math.round(next);
             element.value = digits > 0 ? value.toFixed(digits) : String(value);
-            setNativeWidget(widget, value);
+            setNativeWidget(node, widget, value);
             onStep?.();
             element.select();
         });
@@ -239,20 +260,43 @@ function createSamplerPanel(node) {
     lock.style.cssText = "width:36px;height:28px;padding:0;color:#ddd;background:#303030;border:1px solid #666;border-radius:5px;cursor:pointer;";
     lock.style.setProperty("border-radius", "5px", "important");
     const control = seedControlWidget(node);
+    const linkedInput = name => Boolean(node.inputs?.some(input => input.name === name && input.link != null));
+    const syncNumber = (name, field, fallback, label) => {
+        const linked = linkedInput(name);
+        const zh = no8dLocale() === "zh";
+        field.disabled = linked;
+        field.placeholder = linked ? (zh ? "外接" : "Linked") : "";
+        field.title = linked ? (zh ? `外接${label} · 请在上游节点调整` : `${name} supplied by the connected node`) : "";
+        field.style.setProperty("opacity", linked ? "0.65" : "1", "important");
+        field.style.cursor = linked ? "not-allowed" : "text";
+        const value = findWidget(node, name)?.value ?? fallback;
+        field.value = linked ? "" : field.dataset.digits === "2" ? Number(value).toFixed(2) : String(value);
+    };
+    const syncNumbers = () => {
+        syncNumber("steps", steps, 6, "步数");
+        syncNumber("denoise", denoise, 1, "降噪");
+        syncNumber("cfg", cfg, 1, "CFG");
+        syncNumber("seed", seed, 0, "种子");
+        const linked = seed.disabled;
+        lock.disabled = linked;
+        lock.title = seed.title;
+        const locked = String(control?.value || "randomize") === "fixed";
+        lock.textContent = linked ? "↤" : locked ? "🔒" : "🔓";
+        if (linked) lock.removeAttribute("aria-pressed");
+        else lock.setAttribute("aria-pressed", String(locked));
+        const active = !linked && locked;
+        lock.style.setProperty("background", active ? "#2563eb" : "#303030", "important");
+        lock.style.setProperty("border-color", active ? "#60a5fa" : "#666", "important");
+        lock.style.setProperty("color", active ? "#fff" : "#ddd", "important");
+        lock.style.boxShadow = active ? "inset 0 0 0 1px #60a5fa" : "none";
+        lock.style.setProperty("opacity", linked ? "0.65" : "1", "important");
+        lock.style.cursor = linked ? "not-allowed" : "pointer";
+    };
+    node._no8dSyncNumbers = syncNumbers;
     const sync = () => {
         sampler.value = String(findWidget(node, "sampler_name")?.value ?? "");
         scheduler.value = String(findWidget(node, "scheduler")?.value ?? "");
-        cfg.value = Number(findWidget(node, "cfg")?.value ?? 1).toFixed(2);
-        steps.value = String(findWidget(node, "steps")?.value ?? 6);
-        denoise.value = Number(findWidget(node, "denoise")?.value ?? 1).toFixed(2);
-        seed.value = String(findWidget(node, "seed")?.value ?? 0);
-        const locked = String(control?.value || "randomize") === "fixed";
-        lock.textContent = locked ? "🔒" : "🔓";
-        lock.setAttribute("aria-pressed", String(locked));
-        lock.style.setProperty("background", locked ? "#2563eb" : "#303030", "important");
-        lock.style.setProperty("border-color", locked ? "#60a5fa" : "#666", "important");
-        lock.style.setProperty("color", locked ? "#fff" : "#ddd", "important");
-        lock.style.boxShadow = locked ? "inset 0 0 0 1px #60a5fa" : "none";
+        syncNumbers();
         const autoEnabled = generateAutoOutputEnabled(node);
         autoOutput.title = t("autoOutput");
         autoOutput.setAttribute("aria-label", t("autoOutput"));
@@ -265,29 +309,30 @@ function createSamplerPanel(node) {
     node._no8dGenerateSyncSampler = sync;
 
     const lockSeed = () => {
-        if (control && String(control.value || "randomize") !== "fixed") setNativeWidget(control, "fixed");
+        if (control && String(control.value || "randomize") !== "fixed") setNativeWidget(node, control, "fixed");
         sync();
     };
     seed.addEventListener("input", () => {
+        if (linkedInput("seed")) return;
         const value = Number(seed.value);
-        if (Number.isFinite(value)) setNativeWidget(findWidget(node, "seed"), Math.round(value));
+        if (Number.isFinite(value)) setNativeWidget(node, findWidget(node, "seed"), Math.round(value));
         lockSeed();
     });
     lock.addEventListener("click", () => {
-        if (!control) return;
+        if (!control || linkedInput("seed")) return;
         const locked = String(control.value || "randomize") === "fixed";
-        setNativeWidget(control, locked ? "randomize" : "fixed");
+        setNativeWidget(node, control, locked ? "randomize" : "fixed");
         sync();
     });
 
-    const first = makeRow("minmax(0,1fr) minmax(0,1fr) 150px 36px");
+    const first = makeRow("minmax(0,1fr) minmax(0,1fr) 112px 36px");
     first.append(
         makeGroup("sampler", sampler),
         makeGroup("scheduler", scheduler),
         makeGroup("cfg", cfg),
         autoOutput,
     );
-    const second = makeRow("120px 150px minmax(0,1fr) 36px");
+    const second = makeRow("110px 124px minmax(0,1fr) 36px");
     second.append(makeGroup("steps", steps), makeGroup("denoise", denoise), makeGroup("seed", seed), lock);
 
     for (const eventName of ["pointerdown", "pointerup", "mousedown", "mouseup", "click", "dblclick", "wheel", "keydown"]) {
@@ -356,6 +401,7 @@ function refreshAllGenerateLabels(force = false) {
     const locale = no8dLocale();
     if (!force && locale === activeLocale) return;
     activeLocale = locale;
+    emptyPreviewLabel = t("noImage");
     for (const node of app?.graph?._nodes || []) {
         if (!isGenerateNode(node)) continue;
         for (const item of node._no8dGenerateSamplerLabels || []) {
@@ -367,14 +413,26 @@ function refreshAllGenerateLabels(force = false) {
     setDirty();
 }
 
-let cursorFramePending = false;
-function setCursorDirty() {
-    if (cursorFramePending) return;
-    cursorFramePending = true;
+// The classic canvas shares a foreground. Vue widgets have their own canvases.
+const pendingDraws = new Set();
+let drawScheduled = false;
+function requestNodeDraw(node) {
+    if (!node) return;
+    pendingDraws.add(node);
+    if (drawScheduled) return;
+    drawScheduled = true;
     requestAnimationFrame(() => {
-        cursorFramePending = false;
-        triggerGenerateCanvasDraws();
-        app.graph?.setDirtyCanvas?.(true, false);
+        drawScheduled = false;
+        const batch = Array.from(pendingDraws);
+        pendingDraws.clear();
+        let foreground = false;
+        for (const target of batch) {
+            const widget = target._no8dGenerateCanvas;
+            if (!widget || widget.disposed || target.flags?.collapsed) continue;
+            widget.triggerDraw?.();
+            if (!globalThis.LiteGraph?.vueNodesMode || !widget.triggerDraw) foreground = true;
+        }
+        if (foreground) app.graph?.setDirtyCanvas?.(true, false);
     });
 }
 
@@ -423,11 +481,13 @@ function restorePreview(node) {
     const ref = node?.properties?.no8d_generate_preview;
     const widget = node?._no8dGenerateCanvas;
     if (!ref?.filename || !widget) return;
-    if (widget.image?.naturalWidth) {
-        syncNativeImageState(node, ref, widget.image);
+    if (widget.loadingResult != null || widget.disposed) return;
+    if (widget.image?.naturalWidth && imageRefKey(widget.resultRefs.get(widget.image)) === imageRefKey(ref)) {
+        if (!widget.transformActive && !widget.isMaskModeActive()) widget.syncCanvasToImageSize(widget.image);
+        syncNativeImageState(node, ref, widget.image, node.properties.no8d_generate_preview_list);
         return;
     }
-    widget.setPreview(ref).catch((error) => {
+    widget.setPreview(ref, { refs: node.properties.no8d_generate_preview_list }).catch((error) => {
         console.warn("[NO8D Generate] saved preview restore failed", error);
     });
 }
@@ -463,12 +523,30 @@ function makeViewUrl(ref) {
     return api.apiURL(`/view?${params.toString()}`);
 }
 
-function loadImage(ref) {
+function loadImage(ref, signal) {
     return new Promise((resolve, reject) => {
         const image = new Image();
         image.crossOrigin = "anonymous";
-        image.onload = () => resolve(image);
-        image.onerror = reject;
+        image.decoding = "async";
+        const cleanup = () => {
+            clearTimeout(timer);
+            signal?.removeEventListener("abort", abort);
+            image.onload = image.onerror = null;
+        };
+        const fail = message => {
+            cleanup();
+            releaseDecodedImage(image);
+            reject(new Error(message));
+        };
+        const abort = () => fail("Preview superseded");
+        const timer = setTimeout(() => fail("Preview timed out"), 15000);
+        if (signal?.aborted) return abort();
+        signal?.addEventListener("abort", abort, { once: true });
+        image.onload = () => {
+            cleanup();
+            resolve(image);
+        };
+        image.onerror = () => fail("Preview unavailable");
         image.src = makeViewUrl(ref);
     });
 }
@@ -488,16 +566,17 @@ function releasePreviewCanvas(canvas) {
     canvas.height = 0;
 }
 
-function makePreviewCanvas(image) {
+function makePreviewCanvas(image, maxEdge = MAX_PREVIEW_EDGE) {
     if (!image?.naturalWidth || !image?.naturalHeight) return null;
-    const scale = Math.min(1, MAX_PREVIEW_EDGE / Math.max(image.naturalWidth, image.naturalHeight));
-    if (scale >= 1) return null;
+    const scale = Math.min(1, maxEdge / Math.max(image.naturalWidth, image.naturalHeight));
+    if (scale >= 1 && maxEdge === MAX_PREVIEW_EDGE) return null;
     const canvas = document.createElement("canvas");
     canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
     canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
     const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
     ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = "high";
+    ctx.imageSmoothingQuality = "medium";
     ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
     return canvas;
 }
@@ -527,13 +606,28 @@ async function uploadBlob(blob, prefix, nodeId, isCurrent = () => true) {
     if (!isCurrent()) return null;
     const body = new FormData();
     body.append("image", new File([blob], filename, { type: "image/png" }));
-    body.append("type", "input");
+    body.append("type", "temp");
     body.append("subfolder", "no8d_generate");
     body.append("overwrite", "true");
     const response = await api.fetchApi("/upload/image", { method: "POST", body });
     if (!response.ok) throw new Error(`Upload failed: ${response.status}`);
     const data = await response.json();
-    return data.subfolder ? `${data.subfolder}/${data.name}` : data.name;
+    const path = data.subfolder ? `${data.subfolder}/${data.name}` : data.name;
+    // LoadImage and LoadImageMask resolve unannotated paths against input.
+    return `${path} [temp]`;
+}
+
+function uploadedImageRef(path) {
+    // Older workflows stored unannotated input paths. /view needs separate fields.
+    const suffix = " [temp]";
+    const temp = path.endsWith(suffix);
+    const name = (temp ? path.slice(0, -suffix.length) : path).replaceAll("\\", "/");
+    const slash = name.lastIndexOf("/");
+    return {
+        filename: name.slice(slash + 1),
+        subfolder: slash < 0 ? "" : name.slice(0, slash),
+        type: temp ? "temp" : "input",
+    };
 }
 
 function canvasBlob(canvas) {
@@ -679,7 +773,7 @@ function replacePromptLink(value, sourceNodeId, replacementNodeId) {
     return value;
 }
 
-function routePublishedImageAroundGenerate(prompt, nodeId, filename) {
+function routePublishedImageAroundGenerate(prompt, nodeId, filename, sourceRef) {
     const output = prompt?.output;
     const sourceNodeId = String(nodeId);
     if (!output?.[sourceNodeId]) {
@@ -689,7 +783,10 @@ function routePublishedImageAroundGenerate(prompt, nodeId, filename) {
     output[loadNodeId] = {
         class_type: "LoadImage",
         inputs: { image: filename },
-        _meta: { title: "NO8D-Generate published image" },
+        _meta: {
+            title: "NO8D-Generate published image",
+            no8d_source: { node: sourceNodeId, ref: sourceRef },
+        },
     };
     for (const [promptNodeId, promptNode] of Object.entries(output)) {
         if (promptNodeId === sourceNodeId || promptNodeId === loadNodeId) continue;
@@ -724,7 +821,7 @@ function isPublishedOutput(graph, id, type) {
     return type === NODE_NAME || type === "SaveImage" || type === "PreviewImage";
 }
 
-async function queuePublishedGenerateImage(node, filename) {
+async function queuePublishedGenerateImage(node, filename, sourceRef) {
     if (typeof app.graphToPrompt !== "function" || typeof app.api?.queuePrompt !== "function") {
         throw new Error("ComfyUI queue API is unavailable");
     }
@@ -742,7 +839,7 @@ async function queuePublishedGenerateImage(node, filename) {
     } finally {
         manualOutputQueueNodes.delete(nodeId);
     }
-    routePublishedImageAroundGenerate(prompt, nodeId, filename);
+    routePublishedImageAroundGenerate(prompt, nodeId, filename, sourceRef);
     // Only a downstream OUTPUT_NODE can pull Generate through a selected branch.
     // Keep Generate as a target if its branch ends in a transform such as ImageScale.
     const targets = downstreamNodeIds.filter((id) => {
@@ -1143,15 +1240,20 @@ class NO8DGenerateCanvasWidget {
         this.activeEditorAction = null;
         this.flashAction = null;
         this.publishPending = false;
-        // Track completed results by object identity. Editing sources and
+        // Only completed results have a reference. Editing sources and
         // transient sampler frames must never be mistaken for final images.
-        this.completedImages = new WeakSet();
+        this.resultRefs = new WeakMap();
+        this.resultJobs = new Map();
+        this.historyThumbs = new Map();
         this.loadingResult = null;
         this.executionActive = false;
         this.imageHistory = imageRefs(node?.properties?.no8d_generate_history)
             .slice(0, IMAGE_HISTORY_LIMIT)
             .map((ref) => ({ ...ref }));
         this.previewLoadToken = 0;
+        this.sourceLoadToken = 0;
+        this.previewFailed = false;
+        this.failedPreview = null;
         this.disposed = false;
         this.beforeQueued = async () => {
             await this.serializeValue();
@@ -1177,7 +1279,7 @@ class NO8DGenerateCanvasWidget {
             this.hoverImagePoint = null;
             this.releaseTransformCursor();
         }
-        setDirty();
+        requestNodeDraw(this.node);
     }
 
     getValue() {
@@ -1414,7 +1516,7 @@ class NO8DGenerateCanvasWidget {
         const checkpoint = this.editCheckpoint;
         if (!checkpoint) return false;
         this.outpaintResultVisible = false;
-        this.previewLoadToken += 1;
+        this.cancelPreviewLoad();
         this.invalidateMaskCommit();
         this.strokes = [];
         this.activeStroke = null;
@@ -1429,7 +1531,7 @@ class NO8DGenerateCanvasWidget {
             if (this.sourceImageFile) {
                 syncNativeImageState(
                     this.node,
-                    { filename: this.sourceImageFile, type: "input" },
+                    uploadedImageRef(this.sourceImageFile),
                     this.sourceImage,
                 );
             }
@@ -1459,7 +1561,7 @@ class NO8DGenerateCanvasWidget {
         this.maskDirty = this.isOutpaintModeActive();
         this.value = this.getValue();
         if (this.maskDirty) this.scheduleMaskCommit();
-        setDirty();
+        requestNodeDraw(this.node);
         return true;
     }
 
@@ -1511,9 +1613,12 @@ class NO8DGenerateCanvasWidget {
         if (this.disposed) return;
         releaseLegacyCanvas(this);
         this.disposed = true;
+        pendingDraws.delete(this.node);
+        for (const thumb of this.historyThumbs.values()) releasePreviewCanvas(thumb);
+        this.historyThumbs.clear();
         this.setTransformCursor(null);
         this.detachVueHoverCanvas();
-        this.previewLoadToken += 1;
+        this.cancelPreviewLoad();
         this.invalidateMaskCommit();
         this.closeActiveEditor();
         this.clearMaskOverlay();
@@ -1536,8 +1641,11 @@ class NO8DGenerateCanvasWidget {
     }
 
     setValue(value) {
-        this.previewLoadToken += 1;
+        this.uploadedBaseKey = null;
+        this.sourceLoadToken += 1;
+        this.cancelPreviewLoad();
         this.invalidateMaskCommit();
+        this.clearMaskOverlay();
         this.value = String(value || "");
         try {
             const state = JSON.parse(this.value || "{}");
@@ -1607,10 +1715,10 @@ class NO8DGenerateCanvasWidget {
             );
             this.value = this.getValue();
             if (this.sourceImageFile && !this.sourceImage) {
-                const token = ++this.previewLoadToken;
-                loadImage({ filename: this.sourceImageFile, type: "input" })
+                const token = this.sourceLoadToken;
+                loadImage(uploadedImageRef(this.sourceImageFile))
                     .then((image) => {
-                        if (this.disposed || token !== this.previewLoadToken) {
+                        if (this.disposed || token !== this.sourceLoadToken) {
                             releaseDecodedImage(image);
                             return;
                         }
@@ -1624,9 +1732,13 @@ class NO8DGenerateCanvasWidget {
                         }
                         this.ensureImageTransform();
                         if (this.maskDirty) this.scheduleMaskCommit(0);
-                        setDirty();
+                        requestNodeDraw(this.node);
                     })
                     .catch(() => {});
+            } else if (!this.transformActive && !hasRestorableMask && this.image?.naturalWidth) {
+                this.syncCanvasToImageSize(this.image);
+                this.imageTransform = null;
+                this.fitImageTransformToCanvas();
             }
         } catch (_) {
             this.strokes = [];
@@ -1658,14 +1770,148 @@ class NO8DGenerateCanvasWidget {
         if (this.pending) await this.pending;
         if (this.maskDirty) await this.startMaskCommit();
         this.value = this.getValue();
-        setDirty();
+        requestNodeDraw(this.node);
         return this.value;
     }
 
+    openSaveSettings(event, nodePos) {
+        this.closeActiveEditor();
+        const node = this.node;
+        const editor = document.createElement("div");
+        editor.className = "no8d-generate-value-editor no8d-ui no8d-panel";
+        const { presetGroup, valueGroup } = this.createEditorGroups(editor);
+        const title = no8dLocale() === "zh" ? "保存结果路径" : "Save result path";
+        presetGroup.append(this.createEditorLabel(title));
+        valueGroup.style.minWidth = "0";
+        const input = document.createElement("input");
+        input.type = "text";
+        input.setAttribute("aria-label", title);
+        input.spellcheck = false;
+        input.value = originalPrefix(node);
+        input.placeholder = "Moss/%date:yyyy-MM-dd%/Moss-Pro-V4.0";
+        input.style.cssText = "flex:1;min-width:0;height:28px;box-sizing:border-box;padding:3px 6px;color:#eee;background:#181818;border:1px solid #555;border-radius:0;font:14px sans-serif;";
+        valueGroup.append(input);
+        this.bindEditorEvents(editor);
+        this.activeEditor = { element: editor, height: EDITOR_HEIGHT };
+        this.activeEditorAction = "saveSettings";
+        this.positionBottomEditor(editor, event, nodePos);
+        const commit = () => {
+            const value = input.value.trim();
+            if (!value || value === originalPrefix(node)) return;
+            node.graph?.beforeChange?.();
+            node.properties ??= {};
+            node.properties.no8d_original_save = value;
+            node.graph?.afterChange?.();
+        };
+        const close = () => {
+            if (this.valueEditorClose !== close) return;
+            document.removeEventListener("pointerdown", outside, true);
+            this.valueEditorClose = this.activeEditor = this.activeEditorAction = null;
+            editor.remove();
+            requestNodeDraw(node);
+        };
+        const outside = e => {
+            if (editor.contains(e.target)) return;
+            // Commit before a canvas click can start saving the image.
+            commit();
+            setTimeout(close, 0);
+        };
+        input.addEventListener("keydown", e => {
+            e.stopPropagation();
+            if (e.isComposing || !["Enter", "Escape"].includes(e.key)) return;
+            e.preventDefault();
+            if (e.key === "Enter") commit();
+            close();
+        });
+        this.valueEditorClose = close;
+        document.body.append(editor);
+        document.addEventListener("pointerdown", outside, true);
+        input.focus({preventScroll:true});
+        input.select();
+        requestNodeDraw(node);
+    }
+
+    originalSettings() {
+        const value = originalPrefix(this.node).replaceAll("\\", "/")
+            .replace(/%date:[^%]+%/g, token => applyTextReplacements(app, token));
+        const parts = value.split("/");
+        const prefix = parts.pop();
+        if (!prefix || value.startsWith("/")) {
+            throw new Error(no8dLocale() === "zh" ? "请填写相对路径和文件名前缀" : "Enter a relative filename prefix");
+        }
+        return {directory: parts.join("/"), prefix};
+    }
+
+    canUseOriginal() {
+        const ref = this.resultRefs.get(this.image);
+        return !this.disposed && !this.executionActive && !this.publishPending && !this.originalPending
+            && !this.loadingResult && !this.previewFailed && this.image?.naturalWidth
+            && (ref?.type || "temp") === "temp" && !ref?.subfolder && !!ref?.filename;
+    }
+
+    async originalAction(action) {
+        if (!this.canUseOriginal()) return;
+        const node = this.node, image = this.image;
+        const ref = this.resultRefs.get(image);
+        const zh = no8dLocale() === "zh";
+        const label = (cn, en) => zh ? cn : en;
+        const toast = (severity, summary, detail = "") =>
+            app.extensionManager?.toast?.add?.({severity, summary, detail, life: 5500});
+        if (action === "restore" && !window.confirm(label(
+            "载入这张原图的完整工作流？请先保存当前修改。随机风格再次运行时可能变化。",
+            "Load the original workflow? Save current edits first. Random styles can change on rerun."))) return;
+        this.originalPending = action;
+        requestNodeDraw(node);
+        try {
+            const response = await api.fetchApi("/no8d/generate/original", {
+                method: "POST", headers: {"Content-Type": "application/json"},
+                body: JSON.stringify({action, node: String(node.id), filename: ref.filename,
+                    ...(action === "save" ? this.originalSettings() : {}),
+                    job: this.resultJobs.get(imageRefKey(ref))}),
+            });
+            if (!response.ok) throw new Error(response.status === 404
+                ? label("原图或任务记录已过期，请确认后端已更新。", "Preview or job expired. Check backend version.")
+                : label("原图操作失败", "Original action failed") + " (HTTP " + response.status + ")");
+            const result = await response.json();
+            if (action === "save") {
+                toast("success", label("原图已保存", "Original saved"), "output/" + result.file);
+                return;
+            }
+            if (this.disposed || this.image !== image || this.executionActive || node.graph !== app.graph) return;
+            if (action === "restore") {
+                await app.loadGraphData(result.workflow, true, true, "NO8D-" + ref.filename.replace(/\.png$/, ""));
+                return;
+            }
+            const seed = Number(result.seed);
+            const port = node.inputs?.find(input => input.name === "seed");
+            const source = port?.link != null ? node.getInputNode(node.inputs.indexOf(port)) : node;
+            const widget = findWidget(source, "seed");
+            if (result.seed == null || !Number.isSafeInteger(seed) || !widget ||
+                (source !== node && source?.type !== "Seed (rgthree)")) {
+                throw new Error(label("无法安全锁定当前种子来源", "Unsupported seed source or value"));
+            }
+            node.graph?.beforeChange?.();
+            try {
+                setNativeWidget(source, widget, seed);
+                if (source === node) setNativeWidget(node, seedControlWidget(node), "fixed");
+                node._no8dGenerateSyncSampler?.();
+            } finally {
+                node.graph?.afterChange?.();
+            }
+            toast("success", label("已锁定种子", "Seed locked"), result.seed);
+        } catch (error) {
+            toast("error", label("原图操作未完成", "Original action failed"), error.message);
+        } finally {
+            this.originalPending = null;
+            if (!this.disposed) requestNodeDraw(node);
+        }
+    }
+
     canPublishCurrentImage() {
+        if (this.originalPending) return false;
         return !this.disposed && !this.executionActive && !this.publishPending
-            && !this.loadingResult && !generateAutoOutputEnabled(this.node)
-            && this.completedImages.has(this.image)
+            && !this.loadingResult && !this.previewFailed && !generateAutoOutputEnabled(this.node)
+            && this.resultRefs.has(this.image)
             && Boolean(this.image?.naturalWidth && this.image?.naturalHeight)
             && this.node.outputs?.some((output) => output.links?.length > 0);
     }
@@ -1673,11 +1919,16 @@ class NO8DGenerateCanvasWidget {
     async publishCurrentImage() {
         if (!this.canPublishCurrentImage()) return;
         const image = this.image;
+        const ref = this.resultRefs.get(image);
+        const sourceRef = {
+            filename: ref.filename, subfolder: ref.subfolder || "", type: ref.type || "temp",
+            no8d_job: this.resultJobs.get(imageRefKey(ref)),
+        };
         const isCurrent = () => !this.disposed && this.image === image
             && !this.loadingResult && !this.executionActive
             && !generateAutoOutputEnabled(this.node) && this.node.graph === app.graph;
         this.publishPending = true;
-        setDirty();
+        requestNodeDraw(this.node);
         try {
             const canvas = document.createElement("canvas");
             canvas.width = image.naturalWidth;
@@ -1693,11 +1944,11 @@ class NO8DGenerateCanvasWidget {
                 isCurrent,
             );
             if (!filename || !isCurrent()) return;
-            await queuePublishedGenerateImage(this.node, filename);
+            await queuePublishedGenerateImage(this.node, filename, sourceRef);
             this.flashAction = "publish";
             setTimeout(() => {
                 if (this.flashAction === "publish") this.flashAction = null;
-                setDirty();
+                requestNodeDraw(this.node);
             }, 500);
         } catch (error) {
             app.extensionManager?.toast?.add?.({
@@ -1708,7 +1959,7 @@ class NO8DGenerateCanvasWidget {
             });
         } finally {
             this.publishPending = false;
-            setDirty();
+            requestNodeDraw(this.node);
         }
     }
 
@@ -1748,15 +1999,7 @@ class NO8DGenerateCanvasWidget {
     }
 
     maskOverlayCacheKey() {
-        const strokeKey = this.strokes.map((stroke) => {
-            const points = stroke.points || [];
-            const first = points[0] || [0, 0];
-            const last = points[points.length - 1] || first;
-            const checksum = points.reduce((total, point, index) => (
-                total + (index + 1) * (Math.round(point[0]) * 31 + Math.round(point[1]) * 17)
-            ), 0);
-            return `${stroke.op}:${stroke.kind}:${stroke.brushSize}:${points.length}:${Math.round(first[0])},${Math.round(first[1])}:${Math.round(last[0])},${Math.round(last[1])}:${checksum}`;
-        }).join("|");
+        // Stroke edits invalidate the overlay directly, including pointer-up.
         return [
             Math.round(this.canvasRect?.[0] || 0),
             Math.round(this.canvasRect?.[1] || 0),
@@ -1766,7 +2009,7 @@ class NO8DGenerateCanvasWidget {
             this.canvasHeight,
             JSON.stringify(this.imageTransform || {}),
             this.strokes.length,
-            strokeKey,
+            this.strokes.at(-1)?.points.length || 0,
             this.getFeatherPercent(),
             this.maskOpacity,
             this.maskColor,
@@ -2126,9 +2369,36 @@ class NO8DGenerateCanvasWidget {
         left = this.drawPropertyButton(ctx, "mask_opacity", left, y, propertyWidth, height, propertyActive);
         this.drawPropertyButton(ctx, "mask_color", left, y, propertyWidth, height, propertyActive);
 
-        const publishWidth = 124;
+        const zh = no8dLocale() === "zh";
+        const available = width - toolGroupWidth - propertyGroupWidth - 32;
+        const publishWidth = Math.min(124, Math.max(72, available * 0.31));
+        const settingsWidth = 40;
+        const buttonWidth = Math.min(90, (available - publishWidth - settingsWidth - 12) / 3);
+        const start = x + (width - publishWidth - 3 * buttonWidth - settingsWidth - 12) / 2;
+        const pathRect = [start + buttonWidth + 2, y + 8, settingsWidth - 2, height - 16];
+        this.buttons.push({action: "saveSettings", rect: pathRect, enabled: interactionEnabled});
+        ctx.fillStyle = this.activeEditorAction === "saveSettings" ? "#08775a" : "#354d49";
+        fillRoundedRect(ctx, pathRect, 5);
+        ctx.fillStyle = interactionEnabled ? "#fff" : "#888";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.font = "bold 13px sans-serif";
+        ctx.fillText(zh ? "路径" : "Dir", pathRect[0] + pathRect[2] / 2, y + height / 2);
+        const enabled = Boolean(this.canUseOriginal());
+        const actions = [["save", zh ? "保存原图" : "Save PNG"], ["restore", zh ? "恢复参数" : "Restore"], ["seed", zh ? "锁种子" : "Lock seed"]];
+        actions.forEach(([action, title], index) => {
+            const rect = [start + (index ? settingsWidth : 0) + index * (buttonWidth + 4), y + 8, buttonWidth, height - 16];
+            this.buttons.push({action, rect, enabled});
+            ctx.fillStyle = !enabled ? "#303030" : action === "save" ? "#08775a" : "#38465c";
+            fillRoundedRect(ctx, rect, 6);
+            ctx.fillStyle = enabled || this.originalPending === action ? "#fff" : "#888";
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.font = "bold 14px sans-serif";
+            ctx.fillText(this.originalPending === action ? "…" : title, rect[0] + buttonWidth / 2, y + height / 2, buttonWidth - 6);
+        });
         const publishRect = [
-            x + (width - publishWidth) / 2,
+            start + 3 * (buttonWidth + 4) + settingsWidth,
             y + 8,
             publishWidth,
             height - 16,
@@ -2145,14 +2415,18 @@ class NO8DGenerateCanvasWidget {
             publishRect[3] - 1,
         ], 6);
         if (editingImageAvailable && this.canvasWidth && this.canvasHeight) {
-            ctx.fillStyle = publishEnabled ? "#bbb" : "#666";
+            ctx.fillStyle = publishEnabled ? "#fff" : "#888";
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.font = "bold 12px sans-serif";
+            ctx.fillText(zh ? "发送下游" : "Send downstream", publishRect[0] + publishWidth / 2, y + height / 2 - 7, publishWidth - 4);
             ctx.font = "10px sans-serif";
             ctx.textAlign = "center";
             ctx.textBaseline = "middle";
             ctx.fillText(
                 `${this.canvasWidth} × ${this.canvasHeight}  ⇥`,
-                x + width / 2,
-                y + height / 2,
+                publishRect[0] + publishWidth / 2,
+                y + height / 2 + 7, publishWidth - 4,
             );
         }
     }
@@ -2240,6 +2514,7 @@ class NO8DGenerateCanvasWidget {
         width = globalThis.LiteGraph?.vueNodesMode
             ? prepareLegacyCanvas(ctx, width, widgetHeight, this) : (node.size?.[0] || width);
         if (globalThis.LiteGraph?.vueNodesMode) widgetHeight = this.renderHeight || widgetHeight;
+        node._no8dSyncSamplerWidth?.(width);
         this.bindVueHoverCanvas(ctx?.canvas, width, widgetHeight);
         this.rect = [PAD, y + 4, Math.max(1, width - PAD * 2), widgetHeight - 8];
         this.toolbarRect = [this.rect[0], this.rect[1] + this.rect[3] - TOOLBAR_HEIGHT, this.rect[2], TOOLBAR_HEIGHT];
@@ -2249,6 +2524,29 @@ class NO8DGenerateCanvasWidget {
         ];
 
         ctx.save();
+        const live = no8dLiveFrames.get(node);
+        if (live || this.loadingResult != null) {
+            if (live?.bitmap) {
+                drawLiveSamplerPreview(ctx, node, previewRect);
+            } else {
+                // Keep the editable history image intact, but don't present it as this run.
+                const [x, top, w, h] = previewRect;
+                ctx.fillStyle = "#101418";
+                ctx.fillRect(x, top, w, h);
+                ctx.fillStyle = "#b7c5cf";
+                ctx.textAlign = "center";
+                ctx.textBaseline = "middle";
+                ctx.font = "14px sans-serif";
+                const zh = no8dLocale() === "zh";
+                ctx.fillText(live ? (zh ? "等待本次预览…" : "Waiting for this run…")
+                    : (zh ? "载入成图…" : "Loading result…"), x + w / 2, top + h / 2);
+            }
+            this.buttons = [];
+            this.drawToolbar(ctx);
+            ctx.restore();
+            this.repositionActiveEditor();
+            return;
+        }
         ctx.fillStyle = "#080808";
         ctx.fillRect(...previewRect);
         this.canvasRect = fitSizeRect(this.canvasWidth, this.canvasHeight, previewRect);
@@ -2314,14 +2612,22 @@ class NO8DGenerateCanvasWidget {
             }
             this.drawBrushCursor(ctx);
         }
-        if (!this.image?.naturalWidth) {
+        if (!this.image?.naturalWidth || this.previewFailed || this.loadingResult) {
             ctx.fillStyle = "#aaa";
             ctx.font = "12px sans-serif";
             ctx.textAlign = "left";
             ctx.textBaseline = "top";
-            ctx.fillText(t("noImage"), previewRect[0] + 12, previewRect[1] + 12);
+            const zh = (activeLocale || no8dLocale()) === "zh";
+            const message = this.previewFailed
+                ? (zh ? "预览不可用 · 请重新选择历史图或检查临时文件" : "Preview unavailable · Check the file or select another result")
+                : this.loadingResult ? (zh ? "正在加载预览…" : "Loading preview…") : (emptyPreviewLabel || t("noImage"));
+            if (this.image?.naturalWidth) {
+                ctx.fillStyle = "#171717";
+                ctx.fillRect(previewRect[0], previewRect[1], previewRect[2], 34);
+                ctx.fillStyle = "#ddd";
+            }
+            ctx.fillText(message, previewRect[0] + 12, previewRect[1] + 12);
         }
-        drawLiveSamplerPreview(ctx, node, previewRect);
         this.buttons = [];
         this.drawToolbar(ctx);
         ctx.restore();
@@ -2462,17 +2768,28 @@ class NO8DGenerateCanvasWidget {
         if (!this.isCurrentMaskRevision(revision)) return;
         this.maskBaseWidth = this.canvasWidth;
         this.maskBaseHeight = this.canvasHeight;
-        const base = this.renderCompositeBase();
+        // Brush edits change the mask, not the composited source pixels.
+        const baseKey = JSON.stringify([this.sourceImageFile, this.canvasWidth, this.canvasHeight,
+            this.rasterImageTransform()]);
+        if (!this.baseImageFile || this.uploadedBaseKey !== baseKey) {
+            const base = this.renderCompositeBase();
+            if (!base) return;
+            try {
+                const baseBlob = await canvasBlob(base);
+                if (!this.isCurrentMaskRevision(revision)) return;
+                const uploadedBase = await uploadBlob(
+                    baseBlob, "base", this.node.id, () => this.isCurrentMaskRevision(revision),
+                );
+                if (!this.isCurrentMaskRevision(revision)) return;
+                this.baseImageFile = uploadedBase;
+                this.uploadedBaseKey = baseKey;
+            } finally {
+                releasePreviewCanvas(base);
+            }
+        }
         const mask = this.renderExecutionMask() || this.makeEmptyExecutionMask();
-        if (!base || !mask) return;
+        if (!mask) return;
         try {
-            const baseBlob = await canvasBlob(base);
-            if (!this.isCurrentMaskRevision(revision)) return;
-            const uploadedBase = await uploadBlob(
-                baseBlob, "base", this.node.id, () => this.isCurrentMaskRevision(revision),
-            );
-            if (!this.isCurrentMaskRevision(revision)) return;
-            this.baseImageFile = uploadedBase;
             const blob = await canvasBlob(mask);
             if (!this.isCurrentMaskRevision(revision)) return;
             const uploadedMask = await uploadBlob(
@@ -2483,12 +2800,12 @@ class NO8DGenerateCanvasWidget {
             this.maskDirty = false;
             this.value = this.getValue();
         } finally {
-            releasePreviewCanvas(base);
             releasePreviewCanvas(mask);
         }
     }
 
     startMaskCommit() {
+        if (this.pending) return this.pending;
         const task = this.commitMask();
         this.pending = task;
         const clearPending = () => {
@@ -2525,7 +2842,7 @@ class NO8DGenerateCanvasWidget {
             this.scheduleMaskCommit();
         }
         this.value = this.getValue();
-        setDirty();
+        requestNodeDraw(this.node);
     }
 
     activateTransform() {
@@ -2557,7 +2874,7 @@ class NO8DGenerateCanvasWidget {
         }
         this.outpaintResultVisible = false;
         this.value = this.getValue();
-        setDirty();
+        requestNodeDraw(this.node);
     }
 
     runAction(action) {
@@ -2569,7 +2886,7 @@ class NO8DGenerateCanvasWidget {
                 this.editCheckpoint = null;
                 this.outpaintResultVisible = false;
                 this.value = this.getValue();
-                setDirty();
+                requestNodeDraw(this.node);
                 return;
             }
             const enteringInpaint = !this.isMaskToolActive() || this.transformActive;
@@ -2595,11 +2912,11 @@ class NO8DGenerateCanvasWidget {
             this.flashAction = action;
             setTimeout(() => {
                 if (this.flashAction === action) this.flashAction = null;
-                setDirty();
+                requestNodeDraw(this.node);
             }, 140);
         }
         this.value = this.getValue();
-        setDirty();
+        requestNodeDraw(this.node);
     }
 
     propertyValue(action) {
@@ -2619,7 +2936,7 @@ class NO8DGenerateCanvasWidget {
             this.maskOpacity = Math.min(1, Math.max(0.05, value / 100));
         }
         this.clearMaskOverlay();
-        setDirty();
+        requestNodeDraw(this.node);
     }
 
     positionBottomEditor(editor, _event, _nodePos, height = EDITOR_HEIGHT) {
@@ -2724,6 +3041,12 @@ class NO8DGenerateCanvasWidget {
             ...this.imageHistory.filter((item) => imageRefKey(item) !== key),
         ].slice(0, IMAGE_HISTORY_LIMIT);
         this.node.properties = this.node.properties || {};
+        const retained = new Set(this.imageHistory.map(imageRefKey));
+        for (const [name, canvas] of this.historyThumbs) {
+            if (retained.has(name)) continue;
+            releasePreviewCanvas(canvas);
+            this.historyThumbs.delete(name);
+        }
         this.node.properties.no8d_generate_history = this.imageHistory.map(
             (item) => ({ ...item }),
         );
@@ -2738,7 +3061,7 @@ class NO8DGenerateCanvasWidget {
         this.outpaintResultVisible = false;
         await this.setPreview(ref, { clearMask: false, fromHistory: true });
         this.value = this.getValue();
-        setDirty();
+        requestNodeDraw(this.node);
     }
 
     openHistoryEditor(event, _buttonRect, nodePos) {
@@ -2775,9 +3098,15 @@ class NO8DGenerateCanvasWidget {
                 "background:#292929", "border:1px solid #555",
                 "border-radius:5px", "cursor:pointer", "overflow:hidden",
             ].join(";");
-            const image = document.createElement("img");
-            image.src = makeViewUrl(ref);
-            image.alt = button.title;
+            let image = this.historyThumbs.get(imageRefKey(ref));
+            if (!image) {
+                // Older entries restored from workflow JSON have no in-memory thumbnail.
+                image = document.createElement("img");
+                image.decoding = "async";
+                image.loading = "lazy";
+                image.alt = button.title;
+                image.src = makeViewUrl(ref);
+            }
             image.draggable = false;
             image.style.cssText = [
                 "display:block", "width:64px", "height:64px",
@@ -2807,7 +3136,7 @@ class NO8DGenerateCanvasWidget {
             if (this.activeEditorAction === "image_history") {
                 this.activeEditorAction = null;
             }
-            setDirty();
+            requestNodeDraw(this.node);
         };
         const outside = (outsideEvent) => {
             if (!editor.contains(outsideEvent.target)) setTimeout(close, 0);
@@ -2824,7 +3153,7 @@ class NO8DGenerateCanvasWidget {
         const { presetGroup, valueGroup } = this.createEditorGroups(editor);
         this.activeEditor = { element: editor, height: EDITOR_HEIGHT };
         this.activeEditorAction = "mask_color";
-        setDirty();
+        requestNodeDraw(this.node);
         this.positionBottomEditor(editor, event, nodePos);
         this.bindEditorEvents(editor);
 
@@ -2873,7 +3202,7 @@ class NO8DGenerateCanvasWidget {
                 preset.style.outlineOffset = selected ? "1px" : "0";
             }
             this.clearMaskOverlay();
-                setDirty();
+                requestNodeDraw(this.node);
         };
         update(this.maskColor);
         spectrum.addEventListener("input", () => update(hueToHex(spectrum.value)));
@@ -2888,7 +3217,7 @@ class NO8DGenerateCanvasWidget {
             if (this.valueEditorClose === close) this.valueEditorClose = null;
             if (this.activeEditor?.element === editor) this.activeEditor = null;
             if (this.activeEditorAction === "mask_color") this.activeEditorAction = null;
-            setDirty();
+            requestNodeDraw(this.node);
         };
         const outside = (outsideEvent) => {
             if (!editor.contains(outsideEvent.target)) setTimeout(close, 0);
@@ -2929,7 +3258,7 @@ class NO8DGenerateCanvasWidget {
             if (this.valueEditorClose === close) this.valueEditorClose = null;
             if (this.activeEditor?.element === editor) this.activeEditor = null;
             if (this.activeEditorAction === "canvas_ratio") this.activeEditorAction = null;
-            setDirty();
+            requestNodeDraw(this.node);
         };
         const outside = (outsideEvent) => {
             if (!editor.contains(outsideEvent.target)) setTimeout(close, 0);
@@ -3027,7 +3356,7 @@ class NO8DGenerateCanvasWidget {
                 const selected = button.dataset.tool === this.tool;
                 this.setEditorButtonSelected(button, selected);
             }
-            setDirty();
+            requestNodeDraw(this.node);
         };
         const updateSize = (value) => {
             const size = Math.min(512, Math.max(1, Math.round(Number(value) || 1)));
@@ -3036,7 +3365,7 @@ class NO8DGenerateCanvasWidget {
             slider.value = String(size);
             input.value = String(size);
             this.value = this.getValue();
-            setDirty();
+            requestNodeDraw(this.node);
         };
         for (const action of ["lasso", "brush", "eraser"]) {
             const button = document.createElement("button");
@@ -3074,7 +3403,7 @@ class NO8DGenerateCanvasWidget {
             if (this.valueEditorClose === close) this.valueEditorClose = null;
             if (this.activeEditor?.element === editor) this.activeEditor = null;
             if (this.activeEditorAction === "mask_tools") this.activeEditorAction = null;
-            setDirty();
+            requestNodeDraw(this.node);
         };
         const outside = (outsideEvent) => {
             if (!editor.contains(outsideEvent.target)) setTimeout(close, 0);
@@ -3099,7 +3428,7 @@ class NO8DGenerateCanvasWidget {
         const { presetGroup, valueGroup } = this.createEditorGroups(editor);
         this.activeEditor = { element: editor, height: EDITOR_HEIGHT };
         this.activeEditorAction = action;
-        setDirty();
+        requestNodeDraw(this.node);
         this.positionBottomEditor(editor, event, nodePos);
 
         const presetValues = action === "mask_feather"
@@ -3192,7 +3521,7 @@ class NO8DGenerateCanvasWidget {
             if (this.valueEditorClose === close) this.valueEditorClose = null;
             if (this.activeEditor?.element === editor) this.activeEditor = null;
             if (this.activeEditorAction === action) this.activeEditorAction = null;
-            setDirty();
+            requestNodeDraw(this.node);
             if (action === "mask_feather" && this.maskDirty) {
                 this.scheduleMaskCommit();
             }
@@ -3386,19 +3715,21 @@ class NO8DGenerateCanvasWidget {
             return;
         }
         if (this.transformDrag || this.activeStroke) return;
-        this.hoverImagePoint = this.imagePoint(pos);
-        this.setTransformCursor(
-            this.transformActive ? this.transformHit(pos) : null,
-        );
-        this.reopenActiveToolEditor(event, pos);
-        setCursorDirty();
+        if (this.transformActive) this.setTransformCursor(this.transformHit(pos));
+        if (this.transformActive || this.isMaskToolActive()) this.reopenActiveToolEditor(event, pos);
+        // Only brush and eraser paint a hover indicator on the canvas.
+        const point = this.tool === "brush" || this.tool === "eraser" ? this.imagePoint(pos) : null;
+        if (point?.[0] === this.hoverImagePoint?.[0] && point?.[1] === this.hoverImagePoint?.[1]) return;
+        this.hoverImagePoint = point;
+        requestNodeDraw(this.node);
     }
 
     clearHover() {
         if (this.transformDrag || this.activeStroke) return;
+        if (this.transformActive) this.setTransformCursor(null);
+        if (!this.hoverImagePoint) return;
         this.hoverImagePoint = null;
-        this.setTransformCursor(null);
-        setCursorDirty();
+        requestNodeDraw(this.node);
     }
 
     beginTransformDrag(pos) {
@@ -3488,7 +3819,7 @@ class NO8DGenerateCanvasWidget {
         drag.changed = true;
         this.clearMaskOverlay();
         this.maskDirty = true;
-        setCursorDirty();
+        requestNodeDraw(this.node);
         return true;
     }
 
@@ -3516,7 +3847,7 @@ class NO8DGenerateCanvasWidget {
                     const hit = this.transformDrag?.handle || this.transformHit(nodePos);
                     this.setTransformCursor(hit, Boolean(this.transformDrag));
                 }
-                setCursorDirty();
+                requestNodeDraw(this.node);
             } else {
                 this.updateHover(nodePos, event);
             }
@@ -3554,6 +3885,11 @@ class NO8DGenerateCanvasWidget {
                 } else if (button.action === "mask_color") {
                     if (this.activeEditorAction === button.action) this.closeActiveEditor();
                     else this.openColorPicker(event, button.rect, nodePos);
+                } else if (button.action === "saveSettings") {
+                    if (this.activeEditorAction === button.action) this.closeActiveEditor();
+                    else this.openSaveSettings(event, nodePos);
+                } else if (["save", "restore", "seed"].includes(button.action)) {
+                    this.originalAction(button.action);
                 } else if (button.action === "publish") {
                     this.publishCurrentImage();
                 } else {
@@ -3583,7 +3919,7 @@ class NO8DGenerateCanvasWidget {
             this.strokes.push(this.activeStroke);
             this.markMaskDirty();
             this.clearMaskOverlay();
-                setDirty();
+            requestNodeDraw(this.node);
             return true;
         }
 
@@ -3595,8 +3931,8 @@ class NO8DGenerateCanvasWidget {
             const point = this.imagePoint(nodePos, true);
             if (point) this.activeStroke.points.push(point);
             this.clearMaskOverlay();
-                this.maskDirty = true;
-            setCursorDirty();
+            this.maskDirty = true;
+            requestNodeDraw(this.node);
             return true;
         }
 
@@ -3617,6 +3953,8 @@ class NO8DGenerateCanvasWidget {
             if (type.includes("up")) {
                 const point = this.imagePoint(nodePos, true);
                 if (point) this.activeStroke.points.push(point);
+                this.clearMaskOverlay();
+                requestNodeDraw(this.node);
             }
             this.activeStroke = null;
             this.scheduleMaskCommit();
@@ -3625,31 +3963,52 @@ class NO8DGenerateCanvasWidget {
         return pointInRect(nodePos, this.rect);
     }
 
+    cancelPreviewLoad() {
+        this.previewLoadToken += 1;
+        this.previewController?.abort();
+        this.previewController = null;
+        this.loadingResult = null;
+    }
+
     async setPreview(ref, options = {}) {
         if (this.disposed) return;
-        const token = ++this.previewLoadToken;
-        const keepEditingBase = this.isMaskModeActive();
-        const previousImage = this.image;
-        const previousPreview = this.previewImage;
-        const previousSource = this.sourceImage;
-        const previousSourcePreview = this.sourcePreviewImage;
+        this.cancelPreviewLoad();
+        const token = this.previewLoadToken;
+        this.previewController = new AbortController();
         this.loadingResult = token;
+        this.previewFailed = false;
+        this.failedPreview = null;
+        requestNodeDraw(this.node);
         let image;
         try {
-            image = await loadImage(ref);
+            image = await loadImage(ref, this.previewController.signal);
+        } catch (error) {
+            if (this.disposed || token !== this.previewLoadToken) return;
+            this.previewFailed = true;
+            this.failedPreview = { ref, options };
+            throw error;
         } finally {
-            if (this.loadingResult === token) this.loadingResult = null;
-            setDirty();
+            if (this.loadingResult === token) {
+                this.previewController = null;
+                this.loadingResult = null;
+                requestNodeDraw(this.node);
+            }
         }
         if (this.disposed || token !== this.previewLoadToken) {
             releaseDecodedImage(image);
             return;
         }
+        const previousImage = this.image;
+        const previousPreview = this.previewImage;
+        const previousSource = this.sourceImage;
+        const previousSourcePreview = this.sourcePreviewImage;
+        const keepEditingBase = this.isMaskModeActive();
         const preview = makePreviewCanvas(image);
-        this.completedImages.add(image);
+        this.resultRefs.set(image, { ...ref });
         this.image = image;
         this.previewImage = preview;
         if (!keepEditingBase) {
+            this.sourceLoadToken += 1;
             this.outpaintResultVisible = false;
             this.sourceImage = image;
             this.sourcePreviewImage = preview;
@@ -3666,6 +4025,12 @@ class NO8DGenerateCanvasWidget {
         }
         syncNativeImageState(this.node, ref, image, options.refs);
         if (!options.fromHistory) this.recordImageHistory(ref);
+        // Keep only small display copies. Editing always loads the original.
+        const key = imageRefKey(ref);
+        if (!this.historyThumbs.has(key) && this.imageHistory.some(item => imageRefKey(item) === key)) {
+            const thumb = makePreviewCanvas(image, 128);
+            if (thumb) this.historyThumbs.set(key, thumb);
+        }
         if (previousImage && previousImage !== image && previousImage !== this.sourceImage) {
             releaseDecodedImage(previousImage);
         }
@@ -3688,7 +4053,6 @@ class NO8DGenerateCanvasWidget {
             this.maskDirty = maskNeedsCommit;
         }
         if (this.maskDirty) this.scheduleMaskCommit();
-        setDirty();
     }
 }
 
@@ -3723,8 +4087,9 @@ function clearLiveFrame(node) {
     const state = no8dLiveFrames.get(node);
     if (!state) return;
     no8dLiveFrames.delete(node);
+    state.pending = null;
     state.bitmap?.close();
-    setDirty();
+    requestNodeDraw(node);
 }
 
 function resetLiveJob(id) {
@@ -3739,7 +4104,7 @@ function liveTarget(job, ...ids) {
         const node = findNodeFromExecutionId(id);
         if (!isGenerateNode(node)) continue;
         const widget = node._no8dGenerateCanvas;
-        if (!widget || widget.disposed || node.properties?.no8d_live_preview === false) return null;
+        if (!widget || widget.disposed || node.flags?.collapsed || node.properties?.no8d_live_preview === false) return null;
         return node;
     }
     return null;
@@ -3747,7 +4112,7 @@ function liveTarget(job, ...ids) {
 
 function liveState(node) {
     if (!no8dLiveFrames.has(node)) {
-        no8dLiveFrames.set(node, { sequence: 0, bitmap: null, steps: new Map() });
+        no8dLiveFrames.set(node, { decoding: false, pending: null, bitmap: null, steps: new Map() });
     }
     return no8dLiveFrames.get(node);
 }
@@ -3759,38 +4124,65 @@ function installLiveSamplerPreview() {
             if (detail?.prompt_id == null || String(detail.prompt_id) === no8dLiveJob) resetLiveJob(null);
         });
     }
+    api.addEventListener("executing", ({ detail: d }) => {
+        const id = d?.node ?? d;
+        if (typeof id !== "string" && typeof id !== "number") return;
+        const node = liveTarget(d?.prompt_id ?? no8dLiveJob, id);
+        if (node && !no8dLiveFrames.has(node)) {
+            liveState(node);
+            requestNodeDraw(node);
+        }
+    });
     api.addEventListener("progress", ({ detail: d }) => {
         if (!(d?.max > 0) || !Number.isFinite(d.value)) return;
         const node = liveTarget(d.prompt_id, d.node);
         if (!node) return;
         const state = liveState(node);
-        state.steps.set(String(d.node), [d.value, d.max]);
-        if (state.bitmap && state.source === String(d.node)) setDirty();
+        const source = String(d.node);
+        const step = [d.value, d.max];
+        state.steps.set(source, step);
+        // ComfyUI can send the bitmap before its progress, even before decode finishes.
+        if (state.visible?.sources.includes(source) && !state.decoding) {
+            state.step = step;
+            requestNodeDraw(node);
+        }
     });
     // This frontend also emits b_preview for the same blob. Only use the
     // attributed event so two expanded KSamplers cannot share a frame.
     api.addEventListener("b_preview_with_metadata", async ({ detail: d }) => {
-        if (!d?.blob || typeof createImageBitmap !== "function") return;
-        const target = () => liveTarget(d.jobId, d.parentNodeId, d.realNodeId, d.displayNodeId, d.nodeId);
-        const node = target();
+        if (!d?.blob) return;
+        const node = liveTarget(d.jobId, d.parentNodeId, d.realNodeId, d.displayNodeId, d.nodeId);
         if (!node) return;
         const state = liveState(node);
-        const seq = ++state.sequence;
-        let bitmap;
+        // Bound decoding to one in flight plus the newest waiting frame.
+        const sources = [d.nodeId, d.realNodeId].filter(id => id != null).map(String);
+        state.pending = { blob: d.blob, sources };
+        if (state.decoding) return;
+        state.decoding = true;
         try {
-            bitmap = await createImageBitmap(d.blob);
-        } catch (error) {
-            console.warn("[NO8D Generate] Cannot decode sampler preview", error);
-            return;
+            while (state.pending && no8dLiveFrames.get(node) === state) {
+                const frame = state.pending;
+                state.pending = null;
+                let bitmap;
+                try {
+                    bitmap = await createImageBitmap(frame.blob);
+                } catch (error) {
+                    console.warn("[NO8D Generate] Cannot decode sampler preview", error);
+                    continue;
+                }
+                if (no8dLiveFrames.get(node) !== state) {
+                    bitmap.close();
+                    return;
+                }
+                state.bitmap?.close();
+                state.bitmap = bitmap;
+                state.visible = { sources: frame.sources };
+                state.step = frame.sources.map(id => state.steps.get(id)).find(Boolean);
+                requestNodeDraw(node);
+            }
+        } finally {
+            state.decoding = false;
         }
-        if (no8dLiveFrames.get(node) !== state || seq !== state.sequence || target() !== node) {
-            bitmap.close();
-            return;
-        }
-        state.bitmap?.close();
-        state.bitmap = bitmap;
-        state.source = String(d.nodeId);
-        setDirty();
     });
 }
 
@@ -3806,7 +4198,7 @@ function drawLiveSamplerPreview(ctx, node, rect) {
     ctx.fillRect(x, y, w, h);
     ctx.imageSmoothingEnabled = true;
     ctx.drawImage(frame, ...target.slice(0, 4));
-    const step = state.steps.get(state.source);
+    const step = state.step;
     const ratio = step ? Math.max(0, Math.min(1, step[0] / step[1])) : 0;
     ctx.fillStyle = "rgba(10,16,24,0.82)";
     ctx.fillRect(x, y, w, 30);
@@ -3814,7 +4206,7 @@ function drawLiveSamplerPreview(ctx, node, rect) {
     ctx.textBaseline = "middle";
     ctx.textAlign = "left";
     ctx.fillStyle = "#74eed6";
-    ctx.fillText(t("liveSamplerPreview"), x + 12, y + 15);
+    ctx.fillText("●  实时预览", x + 12, y + 15);
     if (step) {
         ctx.textAlign = "right";
         ctx.fillStyle = "#fff";
@@ -3833,16 +4225,25 @@ async function applyGeneratePreview(node, message) {
     clearLiveFrame(node);
     const ref = refs[refs.length - 1];
     const key = imageRefKey(ref);
-    if (node._no8dGeneratePreviewLoad?.key === key) {
+    // Native and websocket callbacks may arrive on different turns.
+    if (!widget.loadingResult && !widget.previewFailed && widget.image?.naturalWidth
+        && imageRefKey(widget.resultRefs.get(widget.image)) === key) {
+        syncNativeImageState(node, ref, widget.image, refs);
+        suppressNativePreview(node);
+        requestNodeDraw(node);
+        return true;
+    }
+    if (node._no8dGeneratePreviewLoad?.key === key
+        && node._no8dGeneratePreviewLoad.token === widget.previewLoadToken) {
         await node._no8dGeneratePreviewLoad.promise;
         return true;
     }
     const promise = widget.setPreview(ref, { clearMask: false, refs });
-    node._no8dGeneratePreviewLoad = { key, promise };
+    node._no8dGeneratePreviewLoad = { key, promise, token: widget.previewLoadToken };
     try {
         await promise;
         suppressNativePreview(node);
-        setDirty();
+        requestNodeDraw(node);
     } finally {
         if (node._no8dGeneratePreviewLoad?.promise === promise) {
             node._no8dGeneratePreviewLoad = null;
@@ -3865,6 +4266,12 @@ app.registerExtension({
         // editable canvas instead, so the native preview must not be created.
         nodeType.prototype.onDrawBackground = function () {};
         wrapBypassRefresh(nodeType);
+        const originalResize = nodeType.prototype.onResize;
+        nodeType.prototype.onResize = function () {
+            const result = originalResize?.apply(this, arguments);
+            requestNodeDraw(this);
+            return result;
+        };
         const originalFindResizeDirection = nodeType.prototype.findResizeDirection;
         nodeType.prototype.findResizeDirection = function (x, y) {
             if (this.resizable === false) return undefined;
@@ -3910,17 +4317,30 @@ app.registerExtension({
         const originalLiveMenu = nodeType.prototype.getExtraMenuOptions;
         nodeType.prototype.getExtraMenuOptions = function (_, options) {
             const result = originalLiveMenu?.apply(this, arguments);
+            const widget = this._no8dGenerateCanvas;
+            const ref = widget?.failedPreview?.ref || this.properties?.no8d_generate_preview;
+            if (ref?.filename && widget && !widget.executionActive && !widget.loadingResult) {
+                options.unshift({
+                    content: no8dLocale() === "zh" ? "重新加载预览（不采样）" : "Reload preview without sampling",
+                    callback: () => {
+                        if (widget.executionActive || widget.loadingResult || widget.disposed) return;
+                        const opts = widget.failedPreview?.options || {
+                            fromHistory: true, refs: this.properties?.no8d_generate_preview_list,
+                        };
+                        widget.setPreview(ref, opts).catch(error => console.warn("[NO8D Generate]", error));
+                    },
+                });
+            }
             const enabled = this.properties?.no8d_live_preview !== false;
-            if (!Array.isArray(options)) return result;
             options.unshift({
-                content: t(enabled ? "disableLivePreview" : "enableLivePreview"),
+                content: enabled ? "关闭实时降噪预览" : "开启实时降噪预览",
                 callback: () => {
                     this.graph?.beforeChange?.();
                     this.properties ??= {};
                     this.properties.no8d_live_preview = !enabled;
                     clearLiveFrame(this);
                     this.graph?.afterChange?.();
-                    setDirty();
+                    requestNodeDraw(this);
                 },
             });
             return result;
@@ -3931,6 +4351,14 @@ app.registerExtension({
             this._no8dGenerateCanvas?.dispose?.();
             this._no8dGenerateCanvas = null;
             originalOnRemoved?.apply(this, arguments);
+        };
+        const oldConnectionsChanged = nodeType.prototype.onConnectionsChange;
+        nodeType.prototype.onConnectionsChange = function (type, slot) {
+            const result = oldConnectionsChanged?.apply(this, arguments);
+            if (["seed", "steps", "denoise", "cfg"].includes(this.inputs?.[slot]?.name)) {
+                queueMicrotask(() => this._no8dSyncNumbers?.());
+            }
+            return result;
         };
         const originalOnConfigure = nodeType.prototype.onConfigure;
         nodeType.prototype.onConfigure = function (info) {
@@ -3997,6 +4425,16 @@ app.registerExtension({
             const node = findGenerateNodeForPreviewEvent(detail);
             if (!node) return;
             try {
+                // The native node callback may load the same result first.
+                // Keep provenance separate from mutable image/editor state.
+                const jobs = node._no8dGenerateCanvas?.resultJobs;
+                if (jobs && detail?.prompt_id) {
+                    for (const ref of refsFromMessage(detail.output)) {
+                        const key = imageRefKey(ref);
+                        if (!jobs.has(key)) jobs.set(key, detail.prompt_id);
+                        if (jobs.size > IMAGE_HISTORY_LIMIT * 2) jobs.delete(jobs.keys().next().value);
+                    }
+                }
                 await applyGeneratePreview(node, detail?.output || detail);
             } catch (error) {
                 console.error("[NO8D Generate] preview load failed", error);

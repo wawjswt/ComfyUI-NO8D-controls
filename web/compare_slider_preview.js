@@ -22,9 +22,28 @@ function currentMode(node) {
     const mode = node?.properties?.no8d_ab_mode;
     return compareModes.includes(mode) ? mode : "lr";
 }
+
+const pendingPreviews = new Set();
+function flushPreviews() {
+    const batch = Array.from(pendingPreviews);
+    pendingPreviews.clear();
+    let foreground = false;
+    for (const node of batch) {
+        const widget = node._no8dCompareWidget;
+        if (!widget || node.flags?.collapsed) continue;
+        widget.triggerDraw?.();
+        if (!globalThis.LiteGraph?.vueNodesMode || !widget.triggerDraw) foreground = true;
+    }
+    if (foreground) app.graph?.setDirtyCanvas?.(true, false);
+}
+
 function refreshPreview(node) {
-    app.graph?.setDirtyCanvas?.(true, true);
-    node?._no8dCompareWidget?.triggerDraw?.();
+    if (!node?._no8dCompareWidget) return;
+    const scheduled = pendingPreviews.size > 0;
+    pendingPreviews.add(node);
+    if (scheduled) return;
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(flushPreviews);
+    else flushPreviews();
 }
 
 const legacyDomStyle = document.createElement("style");
@@ -175,6 +194,7 @@ function loadPreviewImage(node, slot, ref) {
         return;
     }
     const img = new Image();
+    img.decoding = "async";
     img.onload = () => {
         // A pending image can be reused by both slots; the originating slot
         // can change before decoding finishes.
@@ -524,12 +544,11 @@ function startSplitDrag(node, event, pos) {
     if (!["lr","tb","hold"].includes(mode)) return false;
     node._no8dABDragging = true;
     widget.dragging = true;
-    if (mode === "hold") {
-        widget.holdPointerId = event.pointerId;
-        for (const type of ["pointerup", "pointercancel", "blur"])
-            window.addEventListener?.(type, widget.releaseHold, true);
-        refreshPreview(node);
-    } else updateNodeSplit(node, pos);
+    widget.holdPointerId = event.pointerId;
+    for (const type of ["pointerup", "pointercancel", "blur"])
+        window.addEventListener?.(type, widget.releaseHold, true);
+    if (mode === "hold") refreshPreview(node);
+    else updateNodeSplit(node, pos);
     return true;
 }
 
@@ -555,7 +574,7 @@ function stopSplitDrag(node) {
     const widget = node?._no8dCompareWidget;
     const wasDragging = Boolean(node?._no8dABDragging || widget?.dragging);
     if (node) node._no8dABDragging = false;
-    if (widget) {
+    if (widget && wasDragging) {
         widget.dragging = false;
         if (widget.releaseHold) for (const type of ["pointerup", "pointercancel", "blur"])
             window.removeEventListener?.(type, widget.releaseHold, true);
@@ -592,7 +611,9 @@ class NO8DCompareWidget {
         if (mode !== "lr" && mode !== "tb") return false;
         const axis = mode === "tb" ? 1 : 0;
         if (!rect?.[axis + 2]) return false;
-        this.node._no8dSplit = clamp(((pos[axis] - rect[axis]) / rect[axis+2]) * 100, 0, 100);
+        const next = clamp(((pos[axis] - rect[axis]) / rect[axis+2]) * 100, 0, 100);
+        if (next === this.node._no8dSplit) return true;
+        this.node._no8dSplit = next;
         refreshPreview(this.node);
         return true;
     }
@@ -756,12 +777,28 @@ class NO8DCompareWidget {
         return Boolean(this.dragging);
     }
 
+    bindPanCanvas(canvas) {
+        if (canvas === this.panCanvas) return;
+        if (this.panCanvas) {
+            this.panCanvas.removeEventListener("pointerdown", this.forwardCanvasPan, true);
+            this.panCanvas.removeEventListener("pointermove", this.forwardCanvasPan, true);
+            stopCanvasPanTracking(this);
+            stopSplitDrag(this.node);
+        }
+        this.panCanvas = canvas;
+        canvas?.addEventListener("pointerdown", this.forwardCanvasPan, true);
+        canvas?.addEventListener("pointermove", this.forwardCanvasPan, true);
+    }
+
+    releasePair() {
+        if (!this.pairCanvas) return;
+        this.pairCanvas.width = this.pairCanvas.height = 0;
+        this.pairCanvas = this.pairA = this.pairB = null;
+    }
+
     draw(ctx, node, width, y, height) {
         width = prepareLegacyCanvas(ctx, width, height || MIN_HEIGHT, this);
-        if (this.renderCanvas) {
-            this.renderCanvas.addEventListener("pointerdown", this.forwardCanvasPan, true);
-            this.renderCanvas.addEventListener("pointermove", this.forwardCanvasPan, true);
-        }
+        this.bindPanCanvas(this.renderCanvas);
         if (globalThis.LiteGraph?.vueNodesMode) height = this.renderHeight || height;
         const vueMode = Boolean(globalThis.LiteGraph?.vueNodesMode);
         const fullWidth = vueMode ? width : (node.size?.[0] || width);
@@ -787,7 +824,11 @@ class NO8DCompareWidget {
         const hasA = previewReady(a);
         const hasB = previewReady(b);
 
+        if (this.pairCanvas && (!currentMode(node).startsWith("pair") || a !== this.pairA || b !== this.pairB)) {
+            this.releasePair();
+        }
         if (!hasA && !hasB) {
+            this.pageRect = null;
             ctx.fillStyle = "#ddd";
             ctx.font = "12px sans-serif";
             ctx.textAlign = "center";
@@ -918,9 +959,14 @@ function activateNode(node, restore = true) {
 function disposeNode(node) {
     if (!node) return;
     const widget = node._no8dCompareWidget;
-    if (widget) { stopSplitDrag(node); stopCanvasPanTracking(widget); }
-    widget?.renderCanvas?.removeEventListener("pointerdown", widget.forwardCanvasPan, true);
-    widget?.renderCanvas?.removeEventListener("pointermove", widget.forwardCanvasPan, true);
+    clearTimeout(node._no8dABRestoreTimer);
+    node._no8dABLastOutput = null;
+    if (widget) {
+        stopSplitDrag(node);
+        widget.bindPanCanvas(null);
+        widget.releasePair();
+        pendingPreviews.delete(node);
+    }
     releaseLegacyCanvas(node._no8dCompareWidget);
     const images = node._no8dABImages || {};
     for (const entry of new Set([images.a, images.b].filter(Boolean))) {
@@ -955,7 +1001,8 @@ app.registerExtension({
         const onConfigure = nodeType.prototype.onConfigure;
         nodeType.prototype.onConfigure = function () {
             onConfigure?.apply(this, arguments);
-            setTimeout(() => activateNode(this), 0);
+            clearTimeout(this._no8dABRestoreTimer);
+            this._no8dABRestoreTimer = setTimeout(() => activateNode(this), 0);
         };
         const onRemoved = nodeType.prototype.onRemoved;
         nodeType.prototype.onRemoved = function () {

@@ -10,8 +10,7 @@ const source = fs.readFileSync(sourcePath, "utf8")
 const canvasSource = fs.readFileSync(path.join(root, "web", "no8d_canvas.js"), "utf8")
     .replace(/^import .*?;\r?\n/gm, "").replace(/^export /gm, "");
 
-function loadGenerateHelpers(app) {
-    const api = app.api ?? { apiURL: (value) => value };
+function loadGenerateHelpers(app, api = { apiURL: (value) => value }, raf = (callback) => callback()) {
     const registerBypassElement = () => {};
     const factory = new Function(
         "app",
@@ -23,10 +22,7 @@ function loadGenerateHelpers(app) {
         "registerBypassElement",
         "wrapBypassRefresh",
         "requestAnimationFrame",
-        `${canvasSource}\n${source}\nreturn {
-            applyGeneratePreview, NO8DGenerateCanvasWidget, hideToolbarWidgets, setCursorDirty, setDirty,
-            installLiveSamplerPreview, no8dLiveFrames, queuePublishedGenerateImage,
-        };`,
+        `${canvasSource}\n${source}\nreturn { applyGeneratePreview, NO8DGenerateCanvasWidget, hideToolbarWidgets, requestNodeDraw, setDirty, installLiveSamplerPreview, no8dLiveFrames };`,
     );
     return factory(
         app,
@@ -37,7 +33,7 @@ function loadGenerateHelpers(app) {
         () => {},
         registerBypassElement,
         () => {},
-        (callback) => callback(),
+        raf,
     );
 }
 
@@ -77,7 +73,7 @@ helpers.setDirty();
 assert.deepEqual(drawCalls, ["draw"], "dirty graph refreshes the Nodes2.0 legacy canvas bridge");
 assert.deepEqual(dirtyCalls, [[true, true]], "dirty graph keeps the classic canvas invalidation");
 
-helpers.setCursorDirty();
+helpers.requestNodeDraw(node);
 assert.deepEqual(drawCalls, ["draw", "draw"], "cursor refresh redraws the Nodes2.0 legacy canvas bridge");
 assert.deepEqual(dirtyCalls, [[true, true], [true, false]], "cursor refresh keeps partial classic invalidation");
 
@@ -152,128 +148,195 @@ assert.equal(vueCanvas.hasListener("pointermove"), true);
 hoverWidget.dispose();
 assert.equal(vueCanvas.hasListener("pointermove"), false, "disposing removes the Nodes2.0 hover listener");
 
-console.log("generate Nodes2.0 behavior tests passed");
-
-{
-    const listeners = new Map();
-    const api = { addEventListener: (name, handler) => listeners.set(name, handler) };
-    const emit = (name, detail) => listeners.get(name)({ detail });
-    const base = {
-        id: 1, type: "NO8DGenerate", properties: { no8d_generate_auto_output: false },
-        outputs: [{ links: [1, 2] }], _no8dGenerateCanvas: {},
-    };
-    const refine = { id: 2, type: "NO8DGenerate", outputs: [{ links: [3] }], _no8dGenerateCanvas: {} };
-    const select = { id: 3, outputs: [{ links: [4] }] };
-    const save = { id: 4 };
-    const graph = {
-        _nodes: [base, refine, select, save],
-        getNodeById(id) { return this._nodes.find((item) => item.id === Number(id)); },
-        links: { 1: { target_id: 2 }, 2: { target_id: 3 }, 3: { target_id: 3 }, 4: { target_id: 4 } },
-    };
-    base.graph = refine.graph = graph;
-    const client = { api, graph, registerExtension(ext) { this.extension = ext; } };
-    const h = loadGenerateHelpers(client);
-    const widget = Object.create(h.NO8DGenerateCanvasWidget.prototype);
-    Object.assign(widget, { node: base, completedImages: new WeakSet() });
-    const history = { naturalWidth: 64, naturalHeight: 64 };
-    widget.image = history;
-    assert.ok(!widget.canPublishCurrentImage(), "unconfirmed editor source");
-    widget.completedImages.add(history);
-    assert.ok(widget.canPublishCurrentImage(), "completed image without a mask");
-    widget.image = { naturalWidth: 32, naturalHeight: 32 };
-    assert.ok(!widget.canPublishCurrentImage());
-    widget.image = history;
-    assert.ok(widget.canPublishCurrentImage(), "return to a completed image");
-    for (const key of ["publishPending", "executionActive", "loadingResult", "disposed"]) {
-        widget[key] = true;
-        assert.ok(!widget.canPublishCurrentImage(), key);
-        widget[key] = false;
-    }
-    base.properties.no8d_generate_auto_output = true;
-    assert.ok(!widget.canPublishCurrentImage());
-    base.properties.no8d_generate_auto_output = false;
-
-    let sink = "SaveImage";
-    client.graphToPrompt = async () => ({ output: {
-        1: { class_type: base.type }, 2: { class_type: refine.type, inputs: { image: ["1", 0] } },
-        3: { class_type: "Switch", inputs: { on_false: ["1", 0], on_true: ["2", 0] } },
-        4: { class_type: sink, inputs: { images: ["3", 0] } },
-    } });
-    let calls = 0;
-    api.queuePrompt = (_, { output }, options) => {
-        calls++;
-        assert.deepEqual(options.partialExecutionTargets, ["3", "4"]);
-        const [load] = output[3].inputs.on_false;
-        assert.equal(output[load].class_type, "LoadImage");
-        assert.equal(output[load].inputs.image, "selected.png");
-        assert.deepEqual(output[2].inputs.image, [load, 0]);
-        assert.deepEqual(output[3].inputs.on_true, ["2", 0]);
-    };
-    await h.queuePublishedGenerateImage(base, "selected.png");
-    assert.equal(calls, 1);
-    sink = "LatePreview";
-    save.constructor = { nodeData: { name: sink, output_node: true } };
-    await h.queuePublishedGenerateImage(base, "selected.png");
-    assert.equal(calls, 2);
-
-    // A non-output leaf cannot pull the automatic generator into execution.
-    // An independent save branch must not make a missing refinement look successful.
-    client.extension.beforeRegisterNodeDef(null, { name: "CustomPreview", output_node: true });
-    client.extension.beforeRegisterNodeDef(null, { name: "CustomFilter", output_node: false });
-    const output = { output_node: true };
-    for (const [leaf, separateSave, expected, definition, instance] of [
-        ["ImageScale", false, ["2", "3"]],
-        ["ImageScale", true, ["2", "3", "4"]],
-        ["CustomPreview", false, ["3"], { output_node: false }],
-        ["CustomFilter", false, ["2", "3"], output],
-        ["LatePreview", false, ["3"], output],
-        ["InstancePreview", false, ["3"], undefined, output],
-        ["Unknown", false, ["2", "3"]],
-        ["Unknown", true, ["2", "3", "4"]],
-        ["Replaced", false, ["2", "3"], { name: "Other", output_node: true }],
-        ["Malformed", false, ["2", "3"], { output_node: "false" }],
-    ]) {
-        select.constructor = { nodeData: definition };
-        select.nodeData = instance;
-        base.outputs[0].links = separateSave ? [1, 2] : [1];
-        graph.links[2].target_id = 4;
-        select.outputs = [];
-        client.graphToPrompt = async () => ({ output: {
-            1: { class_type: base.type },
-            2: { class_type: refine.type, inputs: { image: ["1", 0] } },
-            3: { class_type: leaf, inputs: { image: ["2", 0] } },
-            ...(separateSave ? { 4: { class_type: "SaveImage", inputs: { images: ["1", 0] } } } : {}),
-        } });
-        let targets;
-        api.queuePrompt = (_, prompt, options) => { targets = options.partialExecutionTargets; };
-        await h.queuePublishedGenerateImage(base, "selected.png");
-        assert.deepEqual(targets.sort(), expected, leaf);
-    }
-
-    h.installLiveSamplerPreview();
-    const original = globalThis.createImageBitmap;
-    try {
-        const pending = [];
-        globalThis.createImageBitmap = () => new Promise((resolve) => pending.push(resolve));
-        const frame = { jobId: "active", nodeId: "1.0.0.1", blob: {} };
-        emit("execution_start", { prompt_id: "active" });
-        await emit("b_preview_with_metadata", { ...frame, jobId: "old" });
-        assert.equal(pending.length, 0);
-        const first = emit("b_preview_with_metadata", frame);
-        const second = emit("b_preview_with_metadata", frame);
-        const closed = [];
-        const bitmap = { close: () => closed.push("current") };
-        pending[1](bitmap);
-        await second;
-        pending[0]({ close: () => closed.push("stale") });
-        await first;
-        assert.equal(h.no8dLiveFrames.get(base).bitmap, bitmap);
-        assert.ok(!h.no8dLiveFrames.has(refine));
-        emit("execution_interrupted", { prompt_id: "active" });
-        assert.equal(h.no8dLiveFrames.size, 0);
-        assert.deepEqual(closed, ["stale", "current"]);
-    } finally {
-        if (original === undefined) delete globalThis.createImageBitmap;
-        else globalThis.createImageBitmap = original;
-    }
+// Drive the same events as an expanded sampler without a GPU or ComfyUI server.
+const frames = [], handlers = {}, pending = [], closed = [], draws = [], invalidations = [];
+const pair = [324, 245].map(id => ({
+    id, type: "NO8DGenerate",
+    _no8dGenerateCanvas: { triggerDraw: () => draws.push(id) },
+}));
+const live = loadGenerateHelpers({
+    registerExtension() {},
+    graph: {
+        getNodeById: id => pair.find(node => node.id === Number(id)),
+        setDirtyCanvas: (...args) => invalidations.push(args),
+    },
+}, { addEventListener: (key, fn) => { handlers[key] = fn; } }, cb => frames.push(cb));
+live.installLiveSamplerPreview();
+const flush = () => frames.splice(0).forEach(fn => fn());
+const originalBitmap = globalThis.createImageBitmap;
+globalThis.createImageBitmap = blob => new Promise(resolve => {
+    pending.push({ blob, done: () => resolve({ blob, close: () => closed.push(blob) }) });
+});
+function frame(step) {
+    const nodeId = "324.0.0.1";
+    handlers.progress({ detail: { node: nodeId, prompt_id: "test", value: step, max: 6 } });
+    return handlers.b_preview_with_metadata({ detail: { nodeId, jobId: "test", blob: step } });
 }
+try {
+    handlers.execution_start({detail:{prompt_id:"test"}});
+    const first = frame(1);
+    for (let i = 2; i <= 6; i++) await frame(i);
+    assert.deepEqual(pending.map(d => d.blob), [1]);
+    pending.shift().done();
+    await Promise.resolve();
+    assert.deepEqual(pending.map(d => d.blob), [6]);
+    pending.shift().done();
+    await first;
+    assert.equal(frames.length, 1);
+    flush();
+    assert.deepEqual(draws, [324]);
+    assert.deepEqual(invalidations, [[true, false]]);
+    assert.deepEqual(live.no8dLiveFrames.get(pair[0]).step, [6, 6]);
+    assert.deepEqual(closed, [1]);
+    const late = frame(7);
+    await frame(8);
+    handlers.execution_interrupted({detail:{prompt_id:"test"}});
+    handlers.execution_start({detail:{prompt_id:"next"}});
+    pending.shift().done();
+    await late;
+    assert.deepEqual(closed, [1, 6, 7]);
+    assert.equal(live.no8dLiveFrames.size, 0);
+    assert.equal(pending.length, 0);
+    flush();
+    pair[0].flags = { collapsed: true };
+    live.requestNodeDraw(pair[0]);
+    flush();
+    assert.deepEqual(draws, [324, 324]);
+    pair[0].flags.collapsed = false;
+    const widget = pair[0]._no8dGenerateCanvas;
+    let loads = 0;
+    widget.resultRefs = new WeakMap();
+    widget.setPreview = async ref => {
+        loads++;
+        widget.image = { naturalWidth: 640 };
+        widget.resultRefs.set(widget.image, ref);
+    };
+    const result = { images: [{ filename: "same.png", type: "temp" }] };
+    await live.applyGeneratePreview(pair[0], result);
+    await live.applyGeneratePreview(pair[0], result);
+    assert.equal(loads, 1);
+    await live.applyGeneratePreview(pair[0], { images: [{filename:"other.png"}] });
+    assert.equal(loads, 2);
+    flush();
+    draws.length = invalidations.length = 0;
+    handlers.execution_start({detail:{prompt_id:"test"}});
+    for (let step = 1; step <= 6; step++) {
+        const decoded = frame(step);
+        pending.shift().done();
+        await decoded;
+        flush();
+    }
+    assert.deepEqual(draws, Array(6).fill(324));
+    assert.deepEqual(invalidations, Array(6).fill([true, false]));
+    handlers.execution_success({detail:{prompt_id:"test"}});
+    flush();
+    assert.equal(live.no8dLiveFrames.size, 0);
+    handlers.execution_start({detail:{prompt_id:"new"}});
+    handlers.executing({detail:"324"});
+    const state = live.no8dLiveFrames.get(pair[0]);
+    assert.equal(state.bitmap, null);
+    const nodeId = "324.0.0.1";
+    const send = jobId => handlers.b_preview_with_metadata({detail:{nodeId, jobId, blob:42}});
+    await send("test");
+    assert.equal(pending.length, 0);
+    for (let value = 1; value <= 4; value++) {
+        const decoded = send("new");
+        const progress = () => handlers.progress({detail:{node:nodeId, prompt_id:"new", value, max:4}});
+        if (value % 2) progress();
+        pending.shift().done();
+        await decoded;
+        if (!(value % 2)) progress();
+        flush();
+        assert.deepEqual(state.step, [value, 4]);
+    }
+    handlers.execution_success({detail:{prompt_id:"new"}});
+    flush();
+} finally {
+    if (originalBitmap === undefined) delete globalThis.createImageBitmap;
+    else globalThis.createImageBitmap = originalBitmap;
+}
+// Idle pointer motion should not schedule work. A brush still needs its cursor.
+const editNode = { id: 8, type: "NO8DGenerate", properties: {} };
+const uploads = [];
+const editHelpers = loadGenerateHelpers(app, {
+    apiURL: value => value,
+    fetchApi: async (url, { body }) => {
+        const name = body.get("image").name;
+        uploads.push(name.split("_")[0]);
+        return { ok: true, json: async () => ({ name, subfolder: "test" }) };
+    },
+}, cb => frames.push(cb));
+const edit = new editHelpers.NO8DGenerateCanvasWidget(editNode, "canvas", "");
+editNode._no8dGenerateCanvas = edit;
+for (let i = 0; i < 500; i++) edit.updateHover([i, 15]);
+assert.equal(frames.length, 0);
+edit.canvasRect = [0, 0, 500, 500, 1];
+edit.tool = "brush";
+edit.updateHover([100, 150]);
+assert.equal(frames.length, 1);
+flush();
+edit.updateHover([100, 150]);
+assert.equal(frames.length, 0);
+edit.clearHover();
+assert.equal(frames.length, 1);
+flush();
+
+const oldImage = globalThis.Image;
+const oldDocument = globalThis.document;
+const images = [];
+function fakeCanvas() {
+    return { width: 0, height: 0, getContext: () => ({ drawImage() {} }),
+        toBlob: cb => cb(new Blob(["pixels"], { type: "image/png" })) };
+}
+try {
+    globalThis.Image = class {
+        constructor() { images.push(this); this.naturalWidth = 800; this.naturalHeight = 400; }
+    };
+    globalThis.document = { createElement: () => fakeCanvas() };
+    edit.tool = null;
+    const slow = edit.setPreview({filename:"old.png"});
+    const current = edit.setPreview({filename:"new.png"});
+    assert.equal(images[0].onload, null);
+    assert.match(images[0].src, /^data:/);
+    images[1].onload();
+    await Promise.all([slow, current]);
+    assert.equal(edit.image, images[1]);
+    assert.equal(edit.imageHistory.length, 1);
+    const firstThumb = [...edit.historyThumbs.values()][0];
+    assert.deepEqual([firstThumb.width, firstThumb.height], [128, 64]);
+    for (let i = 0; i < 7; i++) {
+        const job = edit.setPreview({filename: i + ".png"});
+        images.at(-1).onload();
+        await job;
+    }
+    assert.equal(firstThumb.width, 0);
+    assert.equal(edit.historyThumbs.size, 6);
+    assert.equal(edit.image.naturalWidth, 800);
+    edit.sourceImageFile = "source.png";
+    edit.isMaskModeActive = () => true;
+    edit.renderCompositeBase = edit.renderExecutionMask = fakeCanvas;
+    edit.getValue = () => "{}";
+    edit.markMaskDirty();
+    const commit = edit.startMaskCommit();
+    assert.equal(commit, edit.startMaskCommit());
+    await commit;
+    edit.markMaskDirty();
+    await edit.startMaskCommit();
+    assert.deepEqual(uploads, ["base", "mask", "mask"]);
+    edit.imageTransform.x += 12;
+    edit.markMaskDirty();
+    await edit.startMaskCommit();
+    assert.deepEqual(uploads, ["base", "mask", "mask", "base", "mask"]);
+    const last = edit.setPreview({filename:"late.png"});
+    edit.dispose();
+    await last;
+    assert.equal(edit.historyThumbs.size, 0);
+    assert.equal(edit.image, null);
+} finally {
+    if (oldImage === undefined) delete globalThis.Image;
+    else globalThis.Image = oldImage;
+    if (oldDocument === undefined) delete globalThis.document;
+    else globalThis.document = oldDocument;
+}
+
+console.log("generate Nodes2.0 behavior tests passed");

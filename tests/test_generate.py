@@ -1825,16 +1825,18 @@ class GenerateExpansionTests(unittest.TestCase):
             source,
         )
         self.assertIn('lock.setAttribute("aria-pressed", String(locked));', source)
+        self.assertIn("lock.disabled = linked;", source)
+        self.assertIn("const active = !linked && locked;", source)
         self.assertIn(
-            'lock.style.setProperty("background", locked ? "#2563eb" : "#303030", "important");',
+            'lock.style.setProperty("background", active ? "#2563eb" : "#303030", "important");',
             source,
         )
         self.assertIn('this.buttons.push({ action: "publish"', source)
-        self.assertIn("this.completedImages.add(image);", source)
+        self.assertIn("this.resultRefs.set(image, { ...ref });", source)
         self.assertIn("this.disableAutoOutputForEditing();", source)
         self.assertIn("const publishEnabled = this.canPublishCurrentImage();", source)
         self.assertIn("if (!this.canPublishCurrentImage()) return;", source)
-        self.assertIn("this.completedImages.has(this.image)", source)
+        self.assertIn("this.resultRefs.has(this.image)", source)
         self.assertIn("!generateAutoOutputEnabled(this.node)", source)
         self.assertIn('ctx.fillStyle = publishEnabled ? "#2563eb" : "#303030";', source)
         self.assertIn('`${this.canvasWidth} × ${this.canvasHeight}  ⇥`', source)
@@ -1871,7 +1873,7 @@ class GenerateExpansionTests(unittest.TestCase):
         self.assertIn("function strokeRoundedRect(ctx, rect, radius = 5)", source)
         self.assertIn("fillRoundedRect(ctx, publishRect, 6);", source)
         self.assertIn(
-            "x + (width - publishWidth) / 2,\n"
+            "start + 3 * (buttonWidth + 4) + settingsWidth,\n"
             "            y + 8,\n"
             "            publishWidth,\n"
             "            height - 16,",

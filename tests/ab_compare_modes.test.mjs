@@ -186,3 +186,70 @@ test("a split pane image is not cached when its dimensions arrive before its pix
     w.draw(ctx, node, 400, 0, 320);
     assert.deepEqual(pairLog.filter(([op]) => op === "drawImage").map(([, img]) => img), [a, b]);
 });
+
+test("split drag coalesces each frame and skips the background and idle nodes", () => {
+    const { node, w, context } = setup("lr");
+    const frames = [], dirty = [];
+    let draws = 0;
+    context.requestAnimationFrame = cb => frames.push(cb);
+    context.app.graph.setDirtyCanvas = (...args) => dirty.push(args);
+    w.triggerDraw = () => draws++;
+    for (let i = 0; i < 500; i++) w.setSplitFromPos([i % 80, 0]);
+    assert.equal(frames.length, 1);
+    frames.shift()();
+    assert.equal(node._no8dSplit, 23.75);
+    assert.equal(draws, 1);
+    assert.deepEqual(dirty, [[true, false]]);
+    w.setSplitFromPos([19, 0]);
+    assert.equal(frames.length, 0);
+    context.LiteGraph = { vueNodesMode: true };
+    w.setSplitFromPos([40, 0]);
+    frames.shift()();
+    assert.equal(draws, 2);
+    assert.equal(dirty.length, 1);
+    w.setSplitFromPos([42, 0]);
+    node.flags = { collapsed: true };
+    frames.shift()();
+    assert.equal(draws, 2);
+});
+
+test("canvas replacement removes old listeners and drag ends outside the node", () => {
+    const { w, listeners, node } = setup("tb");
+    const calls = [];
+    const canvas = name => ({
+        addEventListener: event => calls.push([name, "+", event]),
+        removeEventListener: event => calls.push([name, "-", event]),
+    });
+    const first = canvas("first"), second = canvas("second");
+    w.bindPanCanvas(first);
+    w.bindPanCanvas(first);
+    assert.equal(calls.length, 2);
+    w.bindPanCanvas(second);
+    assert.equal(calls.length, 6);
+    assert.deepEqual(calls[2], ["first", "-", "pointerdown"]);
+    w.mouse({ type:"pointerdown", button:0, pointerId:5 }, [12, 12]);
+    listeners.get("pointerup")({pointerId:6});
+    assert.equal(w.dragging, true);
+    listeners.get("blur")({});
+    assert.equal(node._no8dABDragging, false);
+    assert.equal(listeners.size, 0);
+    w.bindPanCanvas(null);
+    assert.equal(calls.length, 8);
+});
+
+test("removal frees the pair canvas and cancels deferred work", () => {
+    const { w, node, draw, pairCanvas, context } = setup("pairLR");
+    const frames = [];
+    context.clearTimeout = () => {};
+    context.releaseLegacyCanvas = () => {};
+    context.requestAnimationFrame = cb => frames.push(cb);
+    draw();
+    assert.ok(pairCanvas.width > 0);
+    context.refreshPreview(node);
+    context.disposeNode(node);
+    frames.shift()();
+    assert.equal(pairCanvas.width, 0);
+    assert.equal(w.pairA, null);
+    assert.equal(w.pairB, null);
+    assert.equal(node._no8dCompareWidget, null);
+});

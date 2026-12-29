@@ -140,10 +140,11 @@ function ensureStyleSheet() {
 .no8d-krea-style-grid::-webkit-scrollbar-thumb { background:#6b7280; border:2px solid #111318; border-radius:999px; }
 .no8d-krea-style-card { outline:none !important; }
 .no8d-krea-style-card:hover { border-color:#6b7280 !important; background:#272a31 !important; }
+.no8d-style-browser:focus-visible .browse-cursor:not(.selected) { outline:2px dashed #aab3c0; outline-offset:-4px; }
 .no8d-krea-style-card.selected { border-color:#41454e !important; box-shadow:none !important; background:#202b3d !important; }
-.no8d-krea-style-card.multi-selected { border-color:#2563eb !important; box-shadow:0 0 0 2px #2563eb inset !important; }
+.no8d-krea-style-card.multi-selected { border-color:#34e6af !important; box-shadow:0 0 0 3px #34e6af inset !important; }
 .no8d-krea-style-card:hover .no8d-krea-style-name { background:#30343c !important; color:#fff !important; }
-.no8d-krea-style-card.selected .no8d-krea-style-name { background:#2563eb !important; color:#fff !important; }
+.no8d-krea-style-card.selected .no8d-krea-style-name { background:#05654e !important; color:#fff !important; }
 .no8d-krea-guide-link:hover { color:#93c5fd !important; text-decoration:underline !important; }
 .no8d-ui button:not(.no8d-krea-style-card):not(:disabled):hover { background:#2563eb !important; border-color:#2563eb !important; color:#fff !important; }
 .no8d-krea-style-tab:not(:disabled):hover { background:#2563eb !important; border-color:#2563eb !important; color:#fff !important; }
@@ -247,7 +248,7 @@ function installUnifiedButtonHover(root) {
 
 function makeUi(node) {
     const root = document.createElement("div");
-    root.classList.add("no8d-ui");
+    root.classList.add("no8d-ui", "no8d-style-browser");
     root.tabIndex = 0;
     root.style.cssText = "width:100%;height:100%;max-width:100%;box-sizing:border-box;padding:8px;overflow:hidden;";
     stopCanvasEvents(root);
@@ -371,8 +372,24 @@ function makeUi(node) {
     libraryBar.replaceChildren(searchInput, outputAll, randomMode);
 
     const status = document.createElement("div");
-    status.style.cssText = "flex:0 0 auto;min-height:18px;color:#d4d4d8;font:12px/18px sans-serif;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
-    status.textContent = tr("loading");
+    status.style.cssText = "display:flex;align-items:center;gap:10px;flex:0 0 42px;min-width:0;padding:0 10px;border-radius:6px;background:#20252c;color:white;";
+    const statusText = document.createElement("span");
+    statusText.setAttribute("role", "status");
+    statusText.style.cssText = "flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font:700 17px/1.3 sans-serif;color:inherit;";
+    statusText.textContent = tr("loading");
+    const clearStyle = document.createElement("button");
+    clearStyle.type = "button";
+    clearStyle.hidden = true;
+    clearStyle.style.cssText = "flex:none;height:30px;min-width:60px;padding:0 8px;font:600 14px sans-serif;border-radius:5px;color:white;background:#252932;border:1px solid #74808c;";
+    clearStyle.onclick = () => {
+        setWidgetValue(findWidget(node, "random_mode"), false);
+        setWidgetValue(findWidget(node, "output_all"), false);
+        setWidgetValue(findWidget(node, "style"), "");
+        selectOnly(node, "");
+        render(node);
+        markGraphChanged(node);
+    };
+    status.append(statusText, clearStyle);
 
     const grid = document.createElement("div");
     grid.className = "no8d-krea-style-grid no8d-panel";
@@ -404,7 +421,7 @@ function makeUi(node) {
 
     panel.append(tabs, libraryBar, status, grid, pager);
     root.append(panel);
-    node._no8dKreaStyleEls = { root, panel, libraryBar, libraryLabel, importLibrary, reloadLibraries, tabs, searchWrap, searchInput, searchClear, addStyle, manageStyles, outputAll, randomMode, status, grid, pager };
+    node._no8dKreaStyleEls = { root, panel, libraryBar, libraryLabel, importLibrary, reloadLibraries, tabs, searchWrap, searchInput, searchClear, addStyle, manageStyles, outputAll, randomMode, status, statusText, clearStyle, grid, pager };
     root.addEventListener("keydown", (event) => handleGalleryKey(node, event));
     if (typeof ResizeObserver !== "undefined") {
         node._no8dKreaResizeObserver = new ResizeObserver(() => {
@@ -1239,13 +1256,10 @@ function showBoundaryFeedback(node, direction, message) {
             { duration: 240, easing: "cubic-bezier(.36,.07,.19,.97)" },
         );
     }
-    const previousText = els.status.textContent;
-    els.status.textContent = message;
-    els.status.style.color = "#fbbf24";
+    els.statusText.textContent = message + " · " + els.statusText.title;
     setTimeout(() => {
         if (node._no8dKreaFeedbackId !== feedbackId) return;
-        els.status.textContent = previousText;
-        els.status.style.color = "#d4d4d8";
+        els.statusText.textContent = els.statusText.title;
     }, 1200);
 }
 
@@ -1350,23 +1364,31 @@ async function showPage(node, nextPage, direction) {
 
 function selectPage(node, page, direction, localIndex = 0) {
     const catalog = node._no8dKreaStyleCatalog;
-    const styleWidget = findWidget(node, "style");
     const items = filteredItems(node, catalog, node._no8dKreaLibrary);
     const pageCount = Math.max(1, Math.ceil(items.length / PAGE_SIZE));
     const targetPage = Math.max(0, Math.min(page, pageCount - 1));
     const target = items[Math.min(targetPage * PAGE_SIZE + localIndex, items.length - 1)];
     if (!target) return;
-    setWidgetValue(styleWidget, target.name);
-    selectOnly(node, target.name);
+    // Paging moves only the browsing cursor. Never commit it to the prompt.
+    node._no8dKreaCursorName = target.name;
     node._no8dKreaStylePage = targetPage;
     render(node, direction);
     node._no8dKreaStyleEls.root.focus({ preventScroll: true });
-    markGraphChanged(node);
 }
 
 function handleGalleryKey(node, event) {
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.key === "Enter" && event.target === node._no8dKreaStyleEls.root && !event.repeat) {
+        const card = node._no8dKreaCursorCard;
+        if (card && card.dataset.styleName === node._no8dKreaCursorName) {
+            event.preventDefault();
+            event.stopPropagation();
+            card.click();
+        }
+        return;
+    }
     const keys = new Set(["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End"]);
-    if (!keys.has(event.key) || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (!keys.has(event.key)) return;
     if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement || event.target?.isContentEditable) return;
     const catalog = node._no8dKreaStyleCatalog;
     const styleWidget = findWidget(node, "style");
@@ -1376,13 +1398,9 @@ function handleGalleryKey(node, event) {
     const index = items.findIndex((item) => item.name === cursorName);
     if (index < 0) {
         if (items.length) {
-            const target = event.key === "End" ? items.at(-1) : items[0];
-            setWidgetValue(styleWidget, target.name);
-            selectOnly(node, target.name);
-            node._no8dKreaStylePage = event.key === "End" ? Math.floor((items.length - 1) / PAGE_SIZE) : 0;
-            render(node, event.key === "End" ? 1 : -1);
-            node._no8dKreaStyleEls.root.focus({ preventScroll: true });
-            markGraphChanged(node);
+            const last = event.key === "End";
+            selectPage(node, last ? Math.floor((items.length - 1) / PAGE_SIZE) : 0,
+                last ? 1 : -1, last ? PAGE_SIZE - 1 : 0);
         }
         event.preventDefault();
         event.stopPropagation();
@@ -1417,12 +1435,7 @@ function handleGalleryKey(node, event) {
         next = Math.max(0, Math.min(next, items.length - 1));
         direction = Math.sign(Math.floor(next / PAGE_SIZE) - selectedPage);
         if (next !== index) {
-            setWidgetValue(styleWidget, items[next].name);
-            selectOnly(node, items[next].name);
-            node._no8dKreaStylePage = Math.floor(next / PAGE_SIZE);
-            render(node, direction);
-            node._no8dKreaStyleEls.root.focus({ preventScroll: true });
-            markGraphChanged(node);
+            selectPage(node, Math.floor(next / PAGE_SIZE), direction, next % PAGE_SIZE);
         } else if (index === 0 && (event.key === "ArrowLeft" || event.key === "ArrowUp")) {
             showBoundaryFeedback(node, -1, tr("firstPage"));
         } else if (index === items.length - 1 && (event.key === "ArrowRight" || event.key === "ArrowDown")) {
@@ -1431,6 +1444,14 @@ function handleGalleryKey(node, event) {
     }
     event.preventDefault();
     event.stopPropagation();
+}
+
+// Follow select_style() precedence, independently of keyboard focus and pagination.
+function styleOutput(selection, fallback, cleared, all, random) {
+    if (selection.size) return { mode: "fixed", names: selection };
+    if (all || random) return { mode: all ? "all" : "random", names: new Set() };
+    if (!cleared && fallback) return { mode: "fixed", names: new Set([fallback]) };
+    return { mode: "off", names: new Set() };
 }
 
 function render(node, slideDirection = 0) {
@@ -1459,11 +1480,7 @@ function render(node, slideDirection = 0) {
     els.importLibrary.textContent = tr("importWildcards");
     els.importLibrary.title = tr("importWildcards");
     els.reloadLibraries.title = tr("reload");
-    const libraryItems = filteredItems({ ...node, _no8dKreaSearch: "" }, catalog, library);
     const items = currentLibraryItems(node, catalog);
-    if (!node._no8dKreaSelectionCleared && !libraryItems.some((item) => item.name === styleWidget.value)) {
-        setWidgetValue(styleWidget, libraryItems[0]?.name || "");
-    }
     const query = normalizeSearch(node._no8dKreaSearch);
     els.searchInput.placeholder = tr("search");
     els.searchInput.value = node._no8dKreaSearch || "";
@@ -1476,6 +1493,32 @@ function render(node, slideDirection = 0) {
     els.manageStyles.title = tr("organizeLibrary");
     const randomEnabled = Boolean(findWidget(node, "random_mode")?.value);
     const outputAllEnabled = Boolean(findWidget(node, "output_all")?.value);
+    const currentItem = catalog.styles.find(item => item.name === styleWidget.value);
+    const { mode, names } = styleOutput(node._no8dKreaSelection || new Set(), currentItem?.name,
+        node._no8dKreaSelectionCleared, outputAllEnabled, randomEnabled);
+    const labels = new Map(catalog.styles.map(item => [item.name, displayName(item)]));
+    const chosen = Array.from(names, name => labels.get(name) || name);
+    const fixed = mode === "fixed";
+    const blocked = fixed && (outputAllEnabled || randomEnabled);
+    const empty = mode === "off" || (!fixed && !items.length);
+    const heading = {
+        off: isZh ? "○  无风格 · 仅用原提示词" : "○  No style · Prompt only",
+        fixed: chosen.length > 1 ? (isZh ? "✓  多选 " + chosen.length : "✓  Selected " + chosen.length)
+            : (isZh ? "✓  固定风格" : "✓  Fixed style"),
+        random: isZh ? "⤨  随机风格" : "⤨  Random style",
+        all: isZh ? "▦  全部输出" : "▦  Output all",
+    }[mode];
+    const detail = fixed ? chosen.join("、") : mode === "off" ? "" :
+        items.length ? items.length + " " + tr(query ? "results" : "styles") : tr("noResults");
+    const warning = blocked ? (isZh ? "手选优先 · " : "Manual override · ") : "";
+    els.statusText.textContent = warning + heading + (detail ? "  ·  " + detail : "");
+    els.statusText.title = els.statusText.textContent;
+    els.status.style.background = empty ? "#472b18" : fixed ? "#083e34" : "#282554";
+    els.status.style.color = empty ? "#ffd498" : fixed ? "#90ffda" : "#ddd8ff";
+    els.clearStyle.hidden = mode === "off";
+    els.clearStyle.style.display = mode === "off" ? "none" : "block";
+    els.clearStyle.textContent = isZh ? "清空" : "Clear";
+    els.clearStyle.title = isZh ? "取消所有选择，同时关闭随机和全部输出" : "Clear selections and turn off random and output all";
     els.outputAll.classList.toggle("selected", outputAllEnabled);
     els.outputAll.style.background = outputAllEnabled ? "#2563eb" : "";
     els.outputAll.style.color = outputAllEnabled ? "#fff" : "";
@@ -1615,6 +1658,7 @@ function render(node, slideDirection = 0) {
         const selectedOnPage = pageItems.find((item) => item.name === styleWidget.value);
         node._no8dKreaCursorName = selectedOnPage?.name || pageItems[0]?.name || null;
     }
+    node._no8dKreaCursorCard = null;
     const pageLayer = makePageLayer();
     if (!pageItems.length) {
         const empty = document.createElement("div");
@@ -1628,8 +1672,13 @@ function render(node, slideDirection = 0) {
     for (const item of pageItems) {
         const card = document.createElement("button");
         card.type = "button";
-        const multiSelected = node._no8dKreaSelection?.has(item.name) || false;
-        card.className = `no8d-krea-style-card${item.name === node._no8dKreaCursorName ? " selected" : ""}${multiSelected ? " multi-selected" : ""}`;
+        const checked = names.has(item.name);
+        card.className = "no8d-krea-style-card" + (checked ? " selected multi-selected" : "");
+        card.setAttribute("aria-pressed", String(checked));
+        if (item.name === node._no8dKreaCursorName) {
+            node._no8dKreaCursorCard = card;
+            card.classList.add("browse-cursor");
+        }
         card.dataset.styleName = item.name;
         card.title = displayName(item);
         card.style.cssText = "position:relative;display:flex;flex-direction:column;width:100%;min-width:0;height:auto;box-sizing:border-box;padding:4px;border:1px solid #41454e;border-radius:6px;background:#1b1e23;color:#e4e4e7;cursor:pointer;overflow:hidden;";
@@ -1645,6 +1694,12 @@ function render(node, slideDirection = 0) {
         label.textContent = displayName(item);
         label.style.cssText = "display:flex;width:100%;min-height:48px;padding:7px 8px;box-sizing:border-box;align-items:center;justify-content:center;border-radius:0 0 4px 4px;background:#24272d;color:#f4f4f5;font:700 15px/17px sans-serif;letter-spacing:.1px;text-align:center;overflow:hidden;overflow-wrap:anywhere;";
         card.append(image, label);
+        if (checked) {
+            const tick = document.createElement("span");
+            tick.textContent = "✓";
+            tick.style.cssText = "position:absolute;top:8px;left:8px;width:28px;height:28px;border-radius:50%;background:#46fac1;color:#062d25;font:900 22px/28px sans-serif;text-align:center;box-shadow:0 1px 5px #0009;pointer-events:none;";
+            card.append(tick);
+        }
         if (item.favorite) {
             const favoriteBadge = document.createElement("span");
             favoriteBadge.textContent = "★";
@@ -1708,9 +1763,6 @@ function render(node, slideDirection = 0) {
         pageLayer.append(card);
     }
     fitPageLayer(els.grid, pageLayer);
-    const currentItem = catalog.styles.find((item) => item.name === styleWidget.value);
-    const countLabel = query ? `${items.length} ${tr("results")}` : `${items.length} ${tr("styles")}`;
-    els.status.textContent = `${currentItem ? `${tr("selected")}: ${displayName(currentItem)}` : tr("noSelection")}　|　${countLabel}`;
     els.pager.style.visibility = items.length ? "visible" : "hidden";
     const pageInput = document.createElement("input");
     pageInput.type = "number";
@@ -1814,12 +1866,13 @@ function installUi(node) {
             } catch {
                 node._no8dKreaSelection = new Set();
             }
-            if (!node._no8dKreaSelection.size && styleWidget?.value) selectOnly(node, styleWidget.value);
+            if (!node._no8dKreaSelection.size && styleWidget?.value && !node._no8dKreaSelectionCleared
+                && !findWidget(node, "random_mode")?.value && !findWidget(node, "output_all")?.value) selectOnly(node, styleWidget.value);
             else syncSelectedStyles(node);
             render(node);
         })
         .catch((error) => {
-            node._no8dKreaStyleEls.status.textContent = `${tr("loadFailed")}: ${error.message || error}`;
+            node._no8dKreaStyleEls.statusText.textContent = `${tr("loadFailed")}: ${error.message || error}`;
         });
     requestAnimationFrame(() => syncFrame(node));
 }
